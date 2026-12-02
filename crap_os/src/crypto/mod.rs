@@ -18,11 +18,13 @@
 #![allow(unused_imports)]
 
 pub mod rng;
+pub mod uuid;
 mod hash;
 mod hmac;
 mod cipher;
 
 // Re-export public APIs
+pub use uuid::Uuid;
 pub use rng::{init_cpu, get_random_bytes_vec, get_pseudo_random_bytes_vec};
 
 pub use hash::{md5, sha1, sha256, sha3_512};

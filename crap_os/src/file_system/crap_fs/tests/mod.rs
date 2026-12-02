@@ -8,6 +8,7 @@
 #![allow(unused_imports)]
 
 mod codec;
+mod bootstrap;
 
 /// Runs the implemented CrapFS regression groups.
 ///
@@ -20,5 +21,6 @@ mod codec;
 pub fn run_crapfs_tests() {
     crate::sprintln!("[*] Running CrapFS regression tests...");
     codec::run();
+    bootstrap::run();
     crate::sprintln!("[+] All CrapFS regression tests passed!");
 }

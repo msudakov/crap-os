@@ -1,0 +1,213 @@
+//! Bootstrap layout, checksum, and geometry regression tests.
+//!
+//! Literal field bytes provide an independent serialization fixture. Mutations
+//! with recomputed checksums exercise validation beyond checksum comparison.
+
+#![allow(dead_code)]
+
+use super::super::bootstrap::{Bootstrap, BootstrapError, PAGE_SIZE};
+use crate::crypto::Uuid;
+use crate::crypto::checksum::crc32c;
+
+/// Runs bootstrap serialization, malformed-record, and geometry checks.
+///
+/// # Panics
+///
+/// Panics if any bootstrap regression assertion fails.
+pub(super) fn run() {
+    crate::sprintln!("[*] CrapFS: bootstrap serialization");
+    test_serialization();
+
+    crate::sprintln!("[*] CrapFS: bootstrap validation");
+    test_validation();
+
+    crate::sprintln!("[*] CrapFS: bootstrap geometry");
+    test_geometry();
+}
+
+/// Constructs a deterministic 1 GB volume fixture with separated anchors.
+///
+/// # Returns
+///
+/// Returns bootstrap contents without invoking UUID generation or device I/O.
+fn fixture() -> Bootstrap {
+    Bootstrap {
+        volume_uuid: Uuid::from_bytes([
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+            0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F,
+        ]),
+        generation: 0x0123_4567_89AB_CDEF,
+        volume_size_bytes: 0x4000_0000,
+        catalog_a: 0x20,
+        catalog_b: 0x3_0000,
+        journal_uuid: Uuid::from_bytes([
+            0xF0, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7,
+            0xF8, 0xF9, 0xFA, 0xFB, 0xFC, 0xFD, 0xFE, 0xFF,
+        ]),
+        journal_a: 0x100,
+        journal_b: 0x2_0000,
+        journal_page_count: 2048,
+    }
+}
+
+/// Replaces a page's checksum using a zeroed field and the single-call API.
+///
+/// This deliberately uses a different composition from the production
+/// streaming checksum helper.
+///
+/// # Arguments
+///
+/// * `page` - Complete test page to checksum in place.
+fn seal(page: &mut [u8; PAGE_SIZE]) {
+    page[112..116].fill(0);
+    let checksum = crc32c(page);
+    page[112..116].copy_from_slice(&checksum.to_le_bytes());
+}
+
+/// Checks every serialized field against literal bytes and verifies padding.
+///
+/// # Panics
+///
+/// Panics if serialization, parsing, checksum coverage, or padding is
+/// incorrect.
+fn test_serialization() {
+    let expected_fields: [u8; 112] = [
+        0x43, 0x52, 0x41, 0x50, 0x46, 0x53, 0, 0,
+        1, 0, 0x80, 0, 0, 0, 0, 0,
+        0, 1, 2, 3, 4, 5, 6, 7,
+        8, 9, 10, 11, 12, 13, 14, 15,
+        0xEF, 0xCD, 0xAB, 0x89, 0x67, 0x45, 0x23, 0x01,
+        0, 0, 0, 0x40, 0, 0, 0, 0,
+        0, 0x10, 0, 0, 0, 0x10, 0, 0,
+        0x20, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 3, 0, 0, 0, 0, 0,
+        0xF0, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7,
+        0xF8, 0xF9, 0xFA, 0xFB, 0xFC, 0xFD, 0xFE, 0xFF,
+        0, 1, 0, 0, 0, 0, 0, 0,
+        0, 0, 2, 0, 0, 0, 0, 0,
+        0, 8, 0, 0, 0, 0, 0, 0,
+    ];
+    let bootstrap = fixture();
+    let mut page = [0xA5; PAGE_SIZE];
+    bootstrap.write_to(&mut page).unwrap();
+    assert_eq!(&page[..112], &expected_fields);
+    assert!(page[116..].iter().all(|&byte| byte == 0));
+
+    let stored_crc = [page[112], page[113], page[114], page[115]];
+    page[112..116].fill(0);
+    assert_eq!(stored_crc, crc32c(&page).to_le_bytes());
+    page[112..116].copy_from_slice(&stored_crc);
+    assert_eq!(
+        Bootstrap::parse(&page, bootstrap.volume_size_bytes), Ok(bootstrap)
+    );
+
+    // The same logical contents produce identical bytes for either copy.
+    let mut second = [0; PAGE_SIZE];
+    bootstrap.write_to(&mut second).unwrap();
+    assert_eq!(page, second);
+}
+
+/// Checks malformed pages, unsupported fields, and full-page CRC coverage.
+///
+/// # Panics
+///
+/// Panics if malformed input is accepted or returns an unexpected error.
+fn test_validation() {
+    use BootstrapError::*;
+    let bootstrap = fixture();
+    let mut page = [0; PAGE_SIZE];
+    bootstrap.write_to(&mut page).unwrap();
+
+    assert_eq!(
+        Bootstrap::parse(&page[..PAGE_SIZE - 1], bootstrap.volume_size_bytes),
+        Err(InvalidPageSize),
+    );
+    assert_eq!(
+        Bootstrap::parse(&page, bootstrap.volume_size_bytes + PAGE_SIZE as u64),
+        Err(VolumeLengthMismatch),
+    );
+
+    for offset in [16, 32, 40, 56, 72, 88, 104, 112, 4095] {
+        page[offset] ^= 1;
+        assert_eq!(
+            Bootstrap::parse(&page, bootstrap.volume_size_bytes),
+            Err(ChecksumMismatch),
+        );
+        page[offset] ^= 1;
+    }
+
+    // Rechecksum each malformed record so semantic validation must reject it.
+    for (offset, value, error) in [
+        (0, b'X', InvalidSignature),
+        (8, 2, UnsupportedVersion(2)),
+        (10, 127, InvalidHeaderSize),
+        (12, 1, UnsupportedFlags(1)),
+        (48, 1, UnsupportedGeometry),
+        (52, 1, UnsupportedGeometry),
+        (116, 1, NonzeroReservedBytes),
+        (127, 1, NonzeroReservedBytes),
+        (4095, 1, NonzeroReservedBytes),
+    ] {
+        bootstrap.write_to(&mut page).unwrap();
+        page[offset] = value;
+        seal(&mut page);
+        assert_eq!(
+            Bootstrap::parse(&page, bootstrap.volume_size_bytes), Err(error)
+        );
+    }
+
+    // Geometry must also be checked when parsing a checksum-valid record.
+    bootstrap.write_to(&mut page).unwrap();
+    page[56..64].copy_from_slice(&bootstrap.catalog_b.to_le_bytes());
+    seal(&mut page);
+    assert_eq!(
+        Bootstrap::parse(&page, bootstrap.volume_size_bytes),
+        Err(OverlappingRegions),
+    );
+}
+
+/// Checks overflow, out-of-volume references, overlaps, and rejected writes.
+///
+/// # Panics
+///
+/// Panics if invalid geometry is accepted or a rejected write changes output.
+fn test_geometry() {
+    use BootstrapError::*;
+    let bootstrap = fixture();
+    let clusters = bootstrap.volume_size_bytes / PAGE_SIZE as u64;
+    let mut page = [0xA5; PAGE_SIZE];
+    assert_eq!(
+        bootstrap.write_to(&mut page[..PAGE_SIZE - 1]),
+        Err(InvalidPageSize),
+    );
+    assert!(page.iter().all(|&byte| byte == 0xA5));
+
+    for (invalid, error) in [
+        (Bootstrap { volume_size_bytes: 0, ..bootstrap }, InvalidVolumeLength),
+        (Bootstrap { volume_size_bytes: bootstrap.volume_size_bytes - 1,
+            ..bootstrap }, InvalidVolumeLength),
+        (Bootstrap { volume_size_bytes: 17 * PAGE_SIZE as u64, ..bootstrap },
+            InvalidVolumeLength),
+        (Bootstrap { journal_page_count: 2, ..bootstrap },
+            InvalidJournalCapacity),
+        (Bootstrap { catalog_a: clusters, ..bootstrap },
+            InvalidRegion { start: clusters, count: 1 }),
+        (Bootstrap { journal_a: u64::MAX, ..bootstrap },
+            InvalidRegion { start: u64::MAX, count: 2048 }),
+        (Bootstrap { journal_a: clusters - 2047, ..bootstrap },
+            InvalidRegion { start: clusters - 2047, count: 2048 }),
+        (Bootstrap { catalog_a: 0, ..bootstrap }, OverlappingRegions),
+        (Bootstrap { catalog_a: 16, ..bootstrap }, OverlappingRegions),
+        (Bootstrap { catalog_a: clusters - 1, ..bootstrap },
+            OverlappingRegions),
+        (Bootstrap { catalog_a: bootstrap.catalog_b, ..bootstrap },
+            OverlappingRegions),
+        (Bootstrap { catalog_a: bootstrap.journal_a, ..bootstrap },
+            OverlappingRegions),
+        (Bootstrap { journal_b: bootstrap.journal_a + 1, ..bootstrap },
+            OverlappingRegions),
+    ] {
+        assert_eq!(invalid.write_to(&mut page), Err(error));
+        assert!(page.iter().all(|&byte| byte == 0xA5));
+    }
+}

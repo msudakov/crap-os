@@ -12,4 +12,5 @@
 #![allow(unused_imports)]
 
 mod codec;
+mod bootstrap;
 pub mod tests;

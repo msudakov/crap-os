@@ -19,6 +19,7 @@
 
 pub mod rng;
 pub mod uuid;
+pub mod checksum;
 mod hash;
 mod hmac;
 mod cipher;

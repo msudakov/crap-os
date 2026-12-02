@@ -17,10 +17,10 @@
 //!   directory tree and no disk interaction.
 //!   TODO: remove this after stub_fs is no longer needed and native takes over.
 //!
-//! - [`crap_fs`] - the kernel's long-term native on-disk filesystem format.
-//!   Designed specifically for this kernel and implemented against the VFS
-//!   driver contracts.
+//! - [`crap_fs`] - the kernel's native on-disk filesystem format. Designed
+//!   specifically for this kernel and implemented against the VFS driver
+//!   contracts.
 
 pub mod virtual_fs;
 pub mod stub_fs;
-//pub mod native_fs;
+pub mod crap_fs;

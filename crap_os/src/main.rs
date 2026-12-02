@@ -424,6 +424,9 @@ pub extern "C" fn _start(boot_info: *const BootInfo) -> ! {
     // Testing VFS via Stub-FS
     crate::vfs_tests::run_vfs_tests();
 
+    // Testing native Crap-FS
+    file_system::crap_fs::tests::run_crapfs_tests();
+
 
     // Signal the Task Scheduler that the kernel has completed its
     // initialization sequence. After this, the idle task (this task) will only

@@ -1,4 +1,4 @@
-//! Bootstrap page parsing, validation, and serialization.
+//! Bootstrap page parsing, validation, serialization, and selection.
 //!
 //! Bootstrap A occupies cluster 16, immediately after the reserved 64 KB boot
 //! area. Bootstrap B occupies the volume's final cluster. Both contain the
@@ -11,8 +11,14 @@
 //! canonical order. Serialization does not generate identities or generations.
 //!
 //! Parsing validates record contents and anchor geometry without performing
-//! device I/O. Selecting replicas, recovering journals, and deciding whether
-//! a validation failure requires halting belong to the mount/recovery layer.
+//! device I/O. Selection independently parses both available pages and uses
+//! the higher valid generation. Equal-generation pages must agree. One usable
+//! page permits selection when its peer is unreadable or invalid.
+//!
+//! Selection performs no device I/O, repair, generation advancement, or journal
+//! recovery. Selecting an arrangement does not validate its pointed-to data.
+//! Neither usable page, or equal-generation disagreement, produces a diagnostic
+//! for the mount layer's fatal-error handling.
 
 #![allow(dead_code)]
 
@@ -319,6 +325,103 @@ impl Bootstrap {
 
         Ok(())
     }
+}
+
+/// Reason reading a usable bootstrap from one fixed location failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BootstrapReadError {
+    /// The caller could not read the page from its fixed device location.
+    Unreadable,
+
+    /// The page failed parsing or validation.
+    Invalid(BootstrapError),
+}
+
+/// Errors encountered while selecting the authoritative bootstrap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BootstrapSelectionError {
+    /// Neither fixed copy supplied usable bootstrap contents.
+    NoUsableCopy {
+        /// Reason bootstrap A could not be used.
+        copy_a: BootstrapReadError,
+        /// Reason bootstrap B could not be used.
+        copy_b: BootstrapReadError,
+    },
+
+    /// Valid copies disagree despite declaring the same generation.
+    ConflictingCopies {
+        /// Generation claimed by both conflicting copies.
+        generation: u64,
+    },
+}
+
+/// Selects bootstrap contents from independently validated fixed-copy pages.
+///
+/// Generation comparison is ordinary unsigned comparison, with no wraparound
+/// interpretation. Equal-generation equality compares every parsed field;
+/// parsing already requires fixed fields and reserved bytes to be canonical.
+/// When only one copy is usable, its generation needs no comparison.
+///
+/// # Arguments
+///
+/// * `copy_a` - Page read from bootstrap A, or `None` if its read failed.
+/// * `copy_b` - Page read from bootstrap B, or `None` if its read failed.
+/// * `opened_volume_size_bytes` - Actual size of the opened volume, in bytes.
+///
+/// # Returns
+///
+/// Returns authoritative bootstrap contents. If neither copy is usable, the
+/// error retains both rejection reasons. Equal-generation disagreement returns
+/// a conflict error instead of selecting an arbitrary copy.
+pub(super) fn select_bootstrap(
+    copy_a: Option<&[u8]>,
+    copy_b: Option<&[u8]>,
+    opened_volume_size_bytes: u64,
+) -> Result<Bootstrap, BootstrapSelectionError> {
+    let copy_a = parse_bootstrap_page(copy_a, opened_volume_size_bytes);
+    let copy_b = parse_bootstrap_page(copy_b, opened_volume_size_bytes);
+
+    match (copy_a, copy_b) {
+        (Ok(a), Ok(b)) => {
+            if a.generation > b.generation {
+                Ok(a)
+            } else if b.generation > a.generation {
+                Ok(b)
+            } else if a == b {
+                Ok(a)
+            } else {
+                Err(BootstrapSelectionError::ConflictingCopies {
+                    generation: a.generation,
+                })
+            }
+        }
+
+        (Ok(bootstrap), Err(_)) | (Err(_), Ok(bootstrap)) => Ok(bootstrap),
+
+        (Err(copy_a), Err(copy_b)) => {
+            Err(BootstrapSelectionError::NoUsableCopy { copy_a, copy_b })
+        }
+    }
+}
+
+/// Parses an available bootstrap page or records that its device read failed.
+///
+/// # Arguments
+///
+/// * `page`                     - Available page bytes, or `None` for an
+///   unreadable page.
+/// * `opened_volume_size_bytes` - Actual volume size used for validation.
+///
+/// # Returns
+///
+/// Returns validated contents, or an unreadable/invalid-page diagnostic.
+fn parse_bootstrap_page(
+    page: Option<&[u8]>,
+    opened_volume_size_bytes: u64,
+) -> Result<Bootstrap, BootstrapReadError> {
+    let page = page.ok_or(BootstrapReadError::Unreadable)?;
+    Bootstrap::parse(page, opened_volume_size_bytes)
+        .map_err(BootstrapReadError::Invalid)
 }
 
 /// Calculates the page checksum while treating its stored CRC field as zero.

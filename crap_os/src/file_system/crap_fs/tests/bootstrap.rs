@@ -1,15 +1,19 @@
-//! Bootstrap layout, checksum, and geometry regression tests.
+//! Bootstrap layout, checksum, geometry, and selection regression tests.
 //!
 //! Literal field bytes provide an independent serialization fixture. Mutations
 //! with recomputed checksums exercise validation beyond checksum comparison.
 
 #![allow(dead_code)]
 
-use super::super::bootstrap::{Bootstrap, BootstrapError, PAGE_SIZE};
+use super::super::bootstrap::{
+    select_bootstrap, Bootstrap, BootstrapError, BootstrapReadError,
+    BootstrapSelectionError, PAGE_SIZE,
+};
 use crate::crypto::Uuid;
 use crate::crypto::checksum::crc32c;
 
-/// Runs bootstrap serialization, malformed-record, and geometry checks.
+/// Runs bootstrap serialization, malformed-record, geometry, and selection
+/// checks.
 ///
 /// # Panics
 ///
@@ -23,6 +27,128 @@ pub(super) fn run() {
 
     crate::sprintln!("[*] CrapFS: bootstrap geometry");
     test_geometry();
+
+    crate::sprintln!("[*] CrapFS: bootstrap copy selection");
+    test_selection();
+
+    crate::sprintln!("[*] CrapFS: bootstrap selection failures");
+    test_selection_failures();
+}
+
+/// Checks equal copies, generation ordering, and single-copy fallback.
+///
+/// Maximum-generation coverage verifies that selection does not interpret
+/// generation values as wrapping counters.
+///
+/// # Panics
+///
+/// Panics if selection chooses incorrect contents or rejects a usable copy.
+fn test_selection() {
+    let bootstrap = fixture();
+    let size = bootstrap.volume_size_bytes;
+    let mut page_a = [0; PAGE_SIZE];
+    let mut page_b = [0; PAGE_SIZE];
+    bootstrap.write_to(&mut page_a).unwrap();
+    bootstrap.write_to(&mut page_b).unwrap();
+
+    assert_eq!(
+        select_bootstrap(Some(&page_a), Some(&page_b), size),
+        Ok(bootstrap),
+    );
+    assert_eq!(
+        select_bootstrap(Some(&page_a), None, size),
+        Ok(bootstrap),
+    );
+    assert_eq!(
+        select_bootstrap(None, Some(&page_b), size),
+        Ok(bootstrap),
+    );
+
+    let newer = Bootstrap {
+        generation: u64::MAX,
+        catalog_a: 0x30,
+        ..bootstrap
+    };
+    newer.write_to(&mut page_b).unwrap();
+    assert_eq!(
+        select_bootstrap(Some(&page_a), Some(&page_b), size),
+        Ok(newer),
+    );
+    assert_eq!(
+        select_bootstrap(Some(&page_b), Some(&page_a), size),
+        Ok(newer),
+    );
+
+    // An unreadable or invalid newer copy cannot displace a valid older one.
+    page_b[0] = 0;
+    assert_eq!(
+        select_bootstrap(Some(&page_a), Some(&page_b), size),
+        Ok(bootstrap),
+    );
+    assert_eq!(
+        select_bootstrap(Some(&page_b), Some(&page_a), size),
+        Ok(bootstrap),
+    );
+
+    // Generation zero remains an ordinary, comparable stored value.
+    let oldest = Bootstrap { generation: 0, ..bootstrap };
+    oldest.write_to(&mut page_a).unwrap();
+    newer.write_to(&mut page_b).unwrap();
+    assert_eq!(
+        select_bootstrap(Some(&page_a), Some(&page_b), size),
+        Ok(newer),
+    );
+}
+
+/// Checks conflicts and preservation of both unusable-copy diagnostics.
+///
+/// # Panics
+///
+/// Panics if conflicting copies are accepted or failure reasons are lost.
+fn test_selection_failures() {
+    use BootstrapReadError::{Invalid, Unreadable};
+    use BootstrapSelectionError::{ConflictingCopies, NoUsableCopy};
+
+    let bootstrap = fixture();
+    let size = bootstrap.volume_size_bytes;
+    let mut page_a = [0; PAGE_SIZE];
+    let mut page_b = [0; PAGE_SIZE];
+    bootstrap.write_to(&mut page_a).unwrap();
+    let conflicting = Bootstrap { catalog_a: 0x30, ..bootstrap };
+    conflicting.write_to(&mut page_b).unwrap();
+
+    assert_eq!(
+        select_bootstrap(Some(&page_a), Some(&page_b), size),
+        Err(ConflictingCopies { generation: bootstrap.generation }),
+    );
+    assert_eq!(
+        select_bootstrap(Some(&page_b), Some(&page_a), size),
+        Err(ConflictingCopies { generation: bootstrap.generation }),
+    );
+    assert_eq!(
+        select_bootstrap(None, None, size),
+        Err(NoUsableCopy { copy_a: Unreadable, copy_b: Unreadable }),
+    );
+
+    page_b[0] = 0;
+    let invalid_signature = Invalid(BootstrapError::InvalidSignature);
+    assert_eq!(
+        select_bootstrap(None, Some(&page_b), size),
+        Err(NoUsableCopy { copy_a: Unreadable, copy_b: invalid_signature }),
+    );
+    assert_eq!(
+        select_bootstrap(Some(&page_b), None, size),
+        Err(NoUsableCopy { copy_a: invalid_signature, copy_b: Unreadable }),
+    );
+
+    page_a[112] ^= 1;
+    assert_eq!(
+        select_bootstrap(Some(&page_a), Some(&page_b), size),
+        Err(NoUsableCopy {
+            copy_a: Invalid(BootstrapError::ChecksumMismatch),
+            copy_b: invalid_signature,
+        }),
+    );
 }
 
 /// Constructs a deterministic 1 GB volume fixture with separated anchors.

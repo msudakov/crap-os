@@ -6,7 +6,8 @@
 #![allow(dead_code)]
 
 use super::super::bootstrap::{
-    select_bootstrap, Bootstrap, BootstrapError, BootstrapReadError,
+    select_bootstrap, Bootstrap, BootstrapError, BootstrapLocation,
+    BootstrapPeerStatus, BootstrapReadError, BootstrapSelection,
     BootstrapSelectionError, PAGE_SIZE,
 };
 use crate::crypto::Uuid;
@@ -35,15 +36,20 @@ pub(super) fn run() {
     test_selection_failures();
 }
 
-/// Checks equal copies, generation ordering, and single-copy fallback.
+/// Checks selected contents, their source, and the other page's condition.
 ///
 /// Maximum-generation coverage verifies that selection does not interpret
 /// generation values as wrapping counters.
 ///
 /// # Panics
 ///
-/// Panics if selection chooses incorrect contents or rejects a usable copy.
+/// Panics if selection loses contents, source, failure details, or repair
+/// state.
 fn test_selection() {
+    use BootstrapLocation::{A, B};
+    use BootstrapPeerStatus::{Matching, OlderGeneration, Unusable};
+    use BootstrapReadError::{Invalid, Unreadable};
+
     let bootstrap = fixture();
     let size = bootstrap.volume_size_bytes;
     let mut page_a = [0; PAGE_SIZE];
@@ -51,18 +57,30 @@ fn test_selection() {
     bootstrap.write_to(&mut page_a).unwrap();
     bootstrap.write_to(&mut page_b).unwrap();
 
+    let matching = BootstrapSelection {
+        bootstrap,
+        source: A,
+        peer_status: Matching,
+    };
     assert_eq!(
         select_bootstrap(Some(&page_a), Some(&page_b), size),
-        Ok(bootstrap),
+        Ok(matching),
     );
+    assert!(!matching.needs_repair());
+
+    let unreadable_peer = BootstrapSelection {
+        peer_status: Unusable(Unreadable),
+        ..matching
+    };
     assert_eq!(
         select_bootstrap(Some(&page_a), None, size),
-        Ok(bootstrap),
+        Ok(unreadable_peer),
     );
     assert_eq!(
         select_bootstrap(None, Some(&page_b), size),
-        Ok(bootstrap),
+        Ok(BootstrapSelection { source: B, ..unreadable_peer }),
     );
+    assert!(unreadable_peer.needs_repair());
 
     let newer = Bootstrap {
         generation: u64::MAX,
@@ -70,25 +88,54 @@ fn test_selection() {
         ..bootstrap
     };
     newer.write_to(&mut page_b).unwrap();
-    assert_eq!(
-        select_bootstrap(Some(&page_a), Some(&page_b), size),
-        Ok(newer),
-    );
-    assert_eq!(
-        select_bootstrap(Some(&page_b), Some(&page_a), size),
-        Ok(newer),
-    );
 
-    // An unreadable or invalid newer copy cannot displace a valid older one.
-    page_b[0] = 0;
+    let older_peer = BootstrapSelection {
+        bootstrap: newer,
+        source: B,
+        peer_status: OlderGeneration { generation: bootstrap.generation },
+    };
     assert_eq!(
         select_bootstrap(Some(&page_a), Some(&page_b), size),
-        Ok(bootstrap),
+        Ok(older_peer),
     );
     assert_eq!(
         select_bootstrap(Some(&page_b), Some(&page_a), size),
-        Ok(bootstrap),
+        Ok(BootstrapSelection { source: A, ..older_peer }),
     );
+    assert!(older_peer.needs_repair());
+
+    // A rejected newer page must retain its exact failure in the result.
+    page_b[0] = 0;
+    let invalid_peer = BootstrapSelection {
+        peer_status: Unusable(Invalid(BootstrapError::InvalidSignature)),
+        ..matching
+    };
+    assert_eq!(
+        select_bootstrap(Some(&page_a), Some(&page_b), size),
+        Ok(invalid_peer),
+    );
+    assert_eq!(
+        select_bootstrap(Some(&page_b), Some(&page_a), size),
+        Ok(BootstrapSelection { source: B, ..invalid_peer }),
+    );
+    assert!(invalid_peer.needs_repair());
+
+    // Preserve checksum failure separately from an unreadable page.
+    bootstrap.write_to(&mut page_b).unwrap();
+    page_b[112] ^= 1;
+    let checksum_peer = BootstrapSelection {
+        peer_status: Unusable(Invalid(BootstrapError::ChecksumMismatch)),
+        ..matching
+    };
+    assert_eq!(
+        select_bootstrap(Some(&page_a), Some(&page_b), size),
+        Ok(checksum_peer),
+    );
+    assert_eq!(
+        select_bootstrap(Some(&page_b), Some(&page_a), size),
+        Ok(BootstrapSelection { source: B, ..checksum_peer }),
+    );
+    assert!(checksum_peer.needs_repair());
 
     // Generation zero remains an ordinary, comparable stored value.
     let oldest = Bootstrap { generation: 0, ..bootstrap };
@@ -96,8 +143,25 @@ fn test_selection() {
     newer.write_to(&mut page_b).unwrap();
     assert_eq!(
         select_bootstrap(Some(&page_a), Some(&page_b), size),
-        Ok(newer),
+        Ok(BootstrapSelection {
+            peer_status: OlderGeneration { generation: 0 },
+            ..older_peer
+        }),
     );
+
+    // Verified matching contents clear the derived repair indication.
+    newer.write_to(&mut page_a).unwrap();
+    let restored = select_bootstrap(
+        Some(&page_a), Some(&page_b), size).unwrap();
+    assert_eq!(
+        restored,
+        BootstrapSelection {
+            bootstrap: newer,
+            source: A,
+            peer_status: Matching,
+        },
+    );
+    assert!(!restored.needs_repair());
 }
 
 /// Checks conflicts and preservation of both unusable-copy diagnostics.

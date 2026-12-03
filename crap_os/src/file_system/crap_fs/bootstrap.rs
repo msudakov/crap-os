@@ -337,6 +337,70 @@ pub(super) enum BootstrapReadError {
     Invalid(BootstrapError),
 }
 
+/// Fixed device location from which bootstrap contents were selected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BootstrapLocation {
+    /// Bootstrap at cluster 16, following the reserved boot area.
+    A,
+
+    /// Bootstrap in the volume's final cluster.
+    B,
+}
+
+/// Condition of the bootstrap at the location opposite the selected source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BootstrapPeerStatus {
+    /// Both pages are valid and contain identical bootstrap contents.
+    Matching,
+
+    /// The other page is valid but describes an older arrangement.
+    ///
+    /// This can indicate an interrupted bootstrap update. Synchronizing it
+    /// must respect recovery and special-maintenance ordering.
+    OlderGeneration {
+        /// Generation recorded by the other page.
+        generation: u64,
+    },
+
+    /// The other page could not supply usable bootstrap contents.
+    ///
+    /// The reason distinguishes an unsuccessful read from invalid contents.
+    Unusable(BootstrapReadError),
+}
+
+/// Authoritative bootstrap contents and the health of their redundancy.
+///
+/// Successful selection does not imply that both fixed copies are healthy.
+/// Mount code must retain this information for diagnostics and repair work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct BootstrapSelection {
+    /// Contents selected for journal discovery and subsequent mounting.
+    pub bootstrap: Bootstrap,
+
+    /// Fixed location containing the selected contents.
+    pub source: BootstrapLocation,
+
+    /// Condition of the page at the other fixed location.
+    pub peer_status: BootstrapPeerStatus,
+}
+
+impl BootstrapSelection {
+    /// Reports whether the other bootstrap requires repair or synchronization.
+    ///
+    /// This signals pending work without performing or authorizing writes.
+    /// Recovery and maintenance checks must precede repair. The mounted volume
+    /// should retain the condition until repair is flushed and verified;
+    /// unsuccessful repair must not clear it.
+    ///
+    /// # Returns
+    ///
+    /// Returns false when both pages are valid and identical, true if repair
+    /// is required.
+    pub fn needs_repair(&self) -> bool {
+        !matches!(self.peer_status, BootstrapPeerStatus::Matching)
+    }
+}
+
 /// Errors encountered while selecting the authoritative bootstrap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum BootstrapSelectionError {
@@ -370,33 +434,63 @@ pub(super) enum BootstrapSelectionError {
 ///
 /// # Returns
 ///
-/// Returns authoritative bootstrap contents. If neither copy is usable, the
+/// Returns authoritative contents, their source, and the other page's status.
+/// Identical copies select A deterministically. If neither copy is usable, the
 /// error retains both rejection reasons. Equal-generation disagreement returns
 /// a conflict error instead of selecting an arbitrary copy.
 pub(super) fn select_bootstrap(
     copy_a: Option<&[u8]>,
     copy_b: Option<&[u8]>,
     opened_volume_size_bytes: u64,
-) -> Result<Bootstrap, BootstrapSelectionError> {
+) -> Result<BootstrapSelection, BootstrapSelectionError> {
     let copy_a = parse_bootstrap_page(copy_a, opened_volume_size_bytes);
     let copy_b = parse_bootstrap_page(copy_b, opened_volume_size_bytes);
 
     match (copy_a, copy_b) {
         (Ok(a), Ok(b)) => {
             if a.generation > b.generation {
-                Ok(a)
-            } else if b.generation > a.generation {
-                Ok(b)
-            } else if a == b {
-                Ok(a)
-            } else {
+                Ok(BootstrapSelection {
+                    bootstrap: a,
+                    source: BootstrapLocation::A,
+                    peer_status: BootstrapPeerStatus::OlderGeneration {
+                        generation: b.generation,
+                    },
+                })
+            }
+            else if b.generation > a.generation {
+                Ok(BootstrapSelection {
+                    bootstrap: b,
+                    source: BootstrapLocation::B,
+                    peer_status: BootstrapPeerStatus::OlderGeneration {
+                        generation: a.generation,
+                    },
+                })
+            }
+            else if a == b {
+                Ok(BootstrapSelection {
+                    bootstrap: a,
+                    source: BootstrapLocation::A,
+                    peer_status: BootstrapPeerStatus::Matching,
+                })
+            }
+            else {
                 Err(BootstrapSelectionError::ConflictingCopies {
                     generation: a.generation,
                 })
             }
         }
 
-        (Ok(bootstrap), Err(_)) | (Err(_), Ok(bootstrap)) => Ok(bootstrap),
+        (Ok(bootstrap), Err(error)) => Ok(BootstrapSelection {
+            bootstrap,
+            source: BootstrapLocation::A,
+            peer_status: BootstrapPeerStatus::Unusable(error),
+        }),
+
+        (Err(error), Ok(bootstrap)) => Ok(BootstrapSelection {
+            bootstrap,
+            source: BootstrapLocation::B,
+            peer_status: BootstrapPeerStatus::Unusable(error),
+        }),
 
         (Err(copy_a), Err(copy_b)) => {
             Err(BootstrapSelectionError::NoUsableCopy { copy_a, copy_b })

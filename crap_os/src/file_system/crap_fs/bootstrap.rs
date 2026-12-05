@@ -24,6 +24,7 @@
 
 use crate::crypto::Uuid;
 use crate::crypto::checksum::Crc32c;
+use crate::file_system::virtual_fs::driver::BlockDevice;
 use super::codec::*;
 
 /// Size of a bootstrap page and a volume cluster, in bytes.
@@ -417,6 +418,81 @@ pub(super) enum BootstrapSelectionError {
         /// Generation claimed by both conflicting copies.
         generation: u64,
     },
+}
+
+/// Errors encountered while discovering bootstrap contents on a device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BootstrapDiscoveryError {
+    /// The device does not expose the supported 4096-byte logical blocks.
+    UnsupportedBlockSize {
+        /// Logical block size reported by the device, in bytes.
+        block_size_bytes: u32,
+    },
+
+    /// Capacity cannot contain distinct bootstrap locations or overflows bytes.
+    InvalidBlockCount {
+        /// Logical block count reported by the device.
+        block_count: u64,
+    },
+
+    /// Available pages could not supply an authoritative bootstrap.
+    Selection(BootstrapSelectionError),
+}
+
+/// Reads both fixed bootstrap locations and selects authoritative contents.
+///
+/// The device represents the opened volume, with block zero at its beginning.
+/// This initial storage path requires 4096-byte logical blocks. It validates
+/// capacity before I/O, then attempts both reads even when the first fails.
+/// Failed-read buffers are never parsed because their contents are undefined.
+///
+/// The operation allocates no heap storage and uses two page-sized buffers.
+/// It performs no writes, flushes, repairs, or journal recovery. The caller
+/// must retain the returned redundancy status for diagnostics and repair work.
+///
+/// # Arguments
+///
+/// * `device` - Volume device with stable geometry for this operation.
+///
+/// # Returns
+///
+/// Returns selected contents and redundancy status, or a geometry/selection
+/// error. Selection errors preserve per-location failures when neither is
+/// usable.
+pub(super) fn read_bootstrap(
+    device: &dyn BlockDevice,
+) -> Result<BootstrapSelection, BootstrapDiscoveryError> {
+    let block_size_bytes = device.block_size();
+    if block_size_bytes != PAGE_SIZE as u32 {
+        return Err(BootstrapDiscoveryError::UnsupportedBlockSize {
+            block_size_bytes,
+        });
+    }
+
+    let block_count = device.block_count();
+    if block_count <= BOOTSTRAP_A_CLUSTER + 1 {
+        return Err(BootstrapDiscoveryError::InvalidBlockCount { block_count });
+    }
+    let volume_size_bytes = block_count
+        .checked_mul(PAGE_SIZE as u64)
+        .ok_or(BootstrapDiscoveryError::InvalidBlockCount { block_count })?;
+
+    let mut page_a = [0u8; PAGE_SIZE];
+    let mut page_b = [0u8; PAGE_SIZE];
+    let copy_a = if device.read_block(BOOTSTRAP_A_CLUSTER, &mut page_a).is_ok()
+    {
+        Some(&page_a[..])
+    } else {
+        None
+    };
+    let copy_b = if device.read_block(block_count - 1, &mut page_b).is_ok() {
+        Some(&page_b[..])
+    } else {
+        None
+    };
+
+    select_bootstrap(copy_a, copy_b, volume_size_bytes)
+        .map_err(BootstrapDiscoveryError::Selection)
 }
 
 /// Selects bootstrap contents from independently validated fixed-copy pages.

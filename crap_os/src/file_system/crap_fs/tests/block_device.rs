@@ -58,6 +58,9 @@ struct DeviceState {
 
     /// One-shot fault flags indexed by `IoOperation`.
     failures: [bool; 3],
+
+    /// Block whose next otherwise-valid read should fail.
+    read_failure_at: Option<u64>,
 }
 
 /// Memory-backed device with independently controlled visible and durable data.
@@ -89,6 +92,7 @@ impl TestBlockDevice {
                 durable: KernelHashMap::new(),
                 pending: KernelHashMap::new(),
                 failures: [false; 3],
+                read_failure_at: None,
             }),
         }
     }
@@ -103,6 +107,18 @@ impl TestBlockDevice {
     /// * `operation` - Kind of operation whose next invocation should fail.
     pub fn fail_next(&self, operation: IoOperation) {
         self.state.lock().failures[operation as usize] = true;
+    }
+
+    /// Schedules one read failure at a specific logical block.
+    ///
+    /// Reads of other blocks do not consume this fault. A new request replaces
+    /// the previous target. This setting is independent of `fail_next(Read)`.
+    ///
+    /// # Arguments
+    ///
+    /// * `block_number` - Block whose next otherwise-valid read should fail.
+    pub fn fail_read_at(&self, block_number: u64) {
+        self.state.lock().read_failure_at = Some(block_number);
     }
 
     /// Makes selected bytes of a pending block durable without flushing.
@@ -165,6 +181,7 @@ impl TestBlockDevice {
         let mut state = self.state.lock();
         state.pending = KernelHashMap::new();
         state.failures = [false; 3];
+        state.read_failure_at = None;
     }
 
     /// Counts materialized block buffers in pending and durable storage.
@@ -222,7 +239,13 @@ impl BlockDevice for TestBlockDevice {
         }
 
         let mut state = self.state.lock();
+
         if core::mem::take(&mut state.failures[IoOperation::Read as usize]) {
+            return Err(FileSystemError::DiskReadError);
+        }
+
+        if state.read_failure_at == Some(block_number) {
+            state.read_failure_at = None;
             return Err(FileSystemError::DiskReadError);
         }
 

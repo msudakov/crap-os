@@ -6,12 +6,16 @@
 #![allow(dead_code)]
 
 use super::super::bootstrap::{
-    select_bootstrap, Bootstrap, BootstrapError, BootstrapLocation,
+    read_bootstrap, select_bootstrap, Bootstrap, BootstrapDiscoveryError,
+    BootstrapError, BootstrapLocation,
     BootstrapPeerStatus, BootstrapReadError, BootstrapSelection,
     BootstrapSelectionError, PAGE_SIZE,
 };
 use crate::crypto::Uuid;
 use crate::crypto::checksum::crc32c;
+use super::block_device::{IoOperation, TestBlockDevice};
+use crate::file_system::virtual_fs::driver::BlockDevice;
+use crate::file_system::virtual_fs::types::FileSystemError;
 
 /// Runs bootstrap serialization, malformed-record, geometry, and selection
 /// checks.
@@ -34,6 +38,297 @@ pub(super) fn run() {
 
     crate::sprintln!("[*] CrapFS: bootstrap selection failures");
     test_selection_failures();
+
+    crate::sprintln!("[*] CrapFS: bootstrap device discovery");
+    test_device_discovery();
+
+    crate::sprintln!("[*] CrapFS: bootstrap device read failures");
+    test_device_read_failures();
+
+    crate::sprintln!("[*] CrapFS: bootstrap device geometry");
+    test_device_geometry();
+}
+
+/// Creates a device with both fixture bootstrap pages durably stored.
+///
+/// # Returns
+///
+/// Returns sparse storage whose bootstrap pages survive simulated crashes.
+///
+/// # Panics
+///
+/// Panics if fixture serialization or device initialization fails.
+fn bootstrap_device() -> TestBlockDevice {
+    let bootstrap = fixture();
+    let device = TestBlockDevice::new(
+        bootstrap.volume_size_bytes / PAGE_SIZE as u64,
+    );
+    let mut page = [0; PAGE_SIZE];
+    bootstrap.write_to(&mut page).unwrap();
+    device.write_block(16, &page).unwrap();
+    device.write_block(device.block_count() - 1, &page).unwrap();
+    device.flush().unwrap();
+    device.crash();
+    device
+}
+
+/// Checks discovery from durable pages and fallback after an interrupted write.
+///
+/// # Panics
+///
+/// Panics if device discovery loses selection details or performs writes/flushes.
+fn test_device_discovery() {
+    use BootstrapLocation::{A, B};
+    use BootstrapPeerStatus::{Matching, OlderGeneration, Unusable};
+    use BootstrapReadError::Invalid;
+
+    let bootstrap = fixture();
+    let device = bootstrap_device();
+    let last_block = device.block_count() - 1;
+    assert_eq!(
+        read_bootstrap(&device),
+        Ok(BootstrapSelection {
+            bootstrap,
+            source: A,
+            peer_status: Matching,
+        }),
+    );
+    assert_eq!(device.resident_page_count(), 2);
+
+    let newer = Bootstrap {
+        generation: bootstrap.generation + 1,
+        catalog_a: 0x30,
+        ..bootstrap
+    };
+    let mut page = [0; PAGE_SIZE];
+    newer.write_to(&mut page).unwrap();
+    device.write_block(last_block, &page).unwrap();
+
+    // Persist the new generation without its new CRC, then lose pending data.
+    device.persist_bytes(last_block, 32, 8).unwrap();
+    device.crash();
+    assert_eq!(
+        read_bootstrap(&device),
+        Ok(BootstrapSelection {
+            bootstrap,
+            source: A,
+            peer_status: Unusable(Invalid(BootstrapError::ChecksumMismatch)),
+        }),
+    );
+
+    device.write_block(last_block, &page).unwrap();
+    device.flush().unwrap();
+    device.crash();
+    assert_eq!(
+        read_bootstrap(&device),
+        Ok(BootstrapSelection {
+            bootstrap: newer,
+            source: B,
+            peer_status: OlderGeneration { generation: bootstrap.generation },
+        }),
+    );
+
+    // Discovery reports degraded redundancy without trying to repair it.
+    device.write_block(16, &[0; PAGE_SIZE]).unwrap();
+    device.flush().unwrap();
+    device.crash();
+    device.fail_next(IoOperation::Write);
+    device.fail_next(IoOperation::Flush);
+    let selected = read_bootstrap(&device).unwrap();
+    assert_eq!(
+        selected,
+        BootstrapSelection {
+            bootstrap: newer,
+            source: B,
+            peer_status: Unusable(Invalid(BootstrapError::InvalidSignature)),
+        },
+    );
+    assert!(selected.needs_repair());
+
+    // Both scheduled faults remain pending because discovery performs only reads.
+    assert_eq!(
+        device.write_block(16, &page),
+        Err(FileSystemError::DiskWriteError),
+    );
+    assert_eq!(device.flush(), Err(FileSystemError::DiskWriteError));
+}
+
+/// Checks independent read failures, blank storage, and conflicting device pages.
+///
+/// # Panics
+///
+/// Panics if either location is skipped or failure diagnostics are incorrect.
+fn test_device_read_failures() {
+    use BootstrapDiscoveryError::Selection;
+    use BootstrapLocation::{A, B};
+    use BootstrapPeerStatus::{Matching, Unusable};
+    use BootstrapReadError::{Invalid, Unreadable};
+    use BootstrapSelectionError::{ConflictingCopies, NoUsableCopy};
+
+    let bootstrap = fixture();
+    let device = bootstrap_device();
+    let last_block = device.block_count() - 1;
+
+    device.fail_next(IoOperation::Read);
+    assert_eq!(
+        read_bootstrap(&device),
+        Ok(BootstrapSelection {
+            bootstrap,
+            source: B,
+            peer_status: Unusable(Unreadable),
+        }),
+    );
+    device.fail_read_at(last_block);
+    assert_eq!(
+        read_bootstrap(&device),
+        Ok(BootstrapSelection {
+            bootstrap,
+            source: A,
+            peer_status: Unusable(Unreadable),
+        }),
+    );
+    device.fail_next(IoOperation::Read);
+    device.fail_read_at(last_block);
+    assert_eq!(
+        read_bootstrap(&device),
+        Err(Selection(NoUsableCopy {
+            copy_a: Unreadable,
+            copy_b: Unreadable,
+        })),
+    );
+    assert_eq!(
+        read_bootstrap(&device),
+        Ok(BootstrapSelection {
+            bootstrap,
+            source: A,
+            peer_status: Matching,
+        }),
+    );
+
+    let blank = TestBlockDevice::new(device.block_count());
+    assert_eq!(
+        read_bootstrap(&blank),
+        Err(Selection(NoUsableCopy {
+            copy_a: Invalid(BootstrapError::InvalidSignature),
+            copy_b: Invalid(BootstrapError::InvalidSignature),
+        })),
+    );
+
+    let conflicting = Bootstrap { catalog_a: 0x30, ..bootstrap };
+    let mut page = [0; PAGE_SIZE];
+    conflicting.write_to(&mut page).unwrap();
+    device.write_block(last_block, &page).unwrap();
+    device.flush().unwrap();
+    device.crash();
+    assert_eq!(
+        read_bootstrap(&device),
+        Err(Selection(ConflictingCopies {
+            generation: bootstrap.generation,
+        })),
+    );
+}
+
+/// Device exposing only geometry; any storage operation is a test failure.
+struct GeometryOnlyDevice {
+    /// Reported logical block size, in bytes.
+    block_size_bytes: u32,
+    /// Reported logical block count.
+    block_count: u64,
+}
+
+impl BlockDevice for GeometryOnlyDevice {
+    /// Gets the configured logical block size.
+    ///
+    /// # Returns
+    ///
+    /// Returns the fixture's block size in bytes.
+    fn block_size(&self) -> u32 {
+        self.block_size_bytes
+    }
+
+    /// Gets the configured capacity.
+    ///
+    /// # Returns
+    ///
+    /// Returns the fixture's logical block count.
+    fn block_count(&self) -> u64 {
+        self.block_count
+    }
+
+    /// Rejects unexpected reads during geometry validation.
+    ///
+    /// # Arguments
+    ///
+    /// * `_block_number` - Block whose unexpected read was attempted.
+    /// * `_buffer` - Destination of the unexpected read.
+    ///
+    /// # Panics
+    ///
+    /// Always panics; invalid geometry must be rejected before storage access.
+    fn read_block(
+        &self,
+        _block_number: u64,
+        _buffer: &mut [u8],
+    ) -> Result<(), FileSystemError> {
+        panic!("Bootstrap discovery read a device with invalid geometry");
+    }
+
+    /// Rejects writes, which bootstrap discovery must never perform.
+    ///
+    /// # Arguments
+    ///
+    /// * `_block_number` - Block whose unexpected write was attempted.
+    /// * `_buffer` - Source of the unexpected write.
+    ///
+    /// # Panics
+    ///
+    /// Always panics because discovery is read-only.
+    fn write_block(
+        &self,
+        _block_number: u64,
+        _buffer: &[u8],
+    ) -> Result<(), FileSystemError> {
+        panic!("Bootstrap discovery attempted a device write");
+    }
+
+    /// Rejects flushes, which bootstrap discovery must never perform.
+    ///
+    /// # Panics
+    ///
+    /// Always panics because discovery requires no flush.
+    fn flush(&self) -> Result<(), FileSystemError> {
+        panic!("Bootstrap discovery attempted a device flush");
+    }
+}
+
+/// Checks unsupported geometry and overflowing capacities before device I/O.
+///
+/// # Panics
+///
+/// Panics if invalid geometry is accepted or any storage operation is attempted.
+fn test_device_geometry() {
+    for block_size_bytes in [0, 512, 8192] {
+        let device = GeometryOnlyDevice {
+            block_size_bytes,
+            block_count: 262_144,
+        };
+        assert_eq!(
+            read_bootstrap(&device),
+            Err(BootstrapDiscoveryError::UnsupportedBlockSize {
+                block_size_bytes,
+            }),
+        );
+    }
+    for block_count in [0, 16, 17, u64::MAX] {
+        let device = GeometryOnlyDevice {
+            block_size_bytes: 4096,
+            block_count,
+        };
+        assert_eq!(
+            read_bootstrap(&device),
+            Err(BootstrapDiscoveryError::InvalidBlockCount { block_count }),
+        );
+    }
 }
 
 /// Checks selected contents, their source, and the other page's condition.

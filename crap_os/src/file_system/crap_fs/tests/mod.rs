@@ -4,23 +4,27 @@
 //! in separate modules as implementation grows. Assertions panic on failure,
 //! and serial messages identify the group being exercised.
 //! 
-//! Current codec tests need no mounted filesystem or global VFS state.
+//! Tests use isolated fixtures and do not modify the global VFS.
 #![allow(unused_imports)]
 
 mod codec;
 mod bootstrap;
+mod block_device;
 
 /// Runs the implemented CrapFS regression groups.
 ///
-/// Call after serial output initialization. Current groups allocate no heap
-/// storage and do not access hardware devices or modify the global VFS.
+/// Call after serial output and kernel heap initialization. Storage fixtures
+/// allocate sparse memory pages without accessing hardware or the global VFS.
 ///
 /// # Panics
 ///
 /// Panics if any regression assertion fails.
 pub fn run_crapfs_tests() {
     crate::sprintln!("[*] Running CrapFS regression tests...");
+
     codec::run();
     bootstrap::run();
+    block_device::run();
+
     crate::sprintln!("[+] All CrapFS regression tests passed!");
 }

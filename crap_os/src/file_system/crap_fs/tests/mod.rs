@@ -10,6 +10,7 @@
 mod codec;
 mod bootstrap;
 mod block_device;
+mod journal;
 
 /// Runs the implemented CrapFS regression groups.
 ///
@@ -25,6 +26,7 @@ pub fn run_crapfs_tests() {
     codec::run();
     bootstrap::run();
     block_device::run();
+    journal::run();
 
     crate::sprintln!("[+] All CrapFS regression tests passed!");
 }

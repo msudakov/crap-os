@@ -13,4 +13,5 @@
 
 mod codec;
 mod bootstrap;
+mod journal;
 pub mod tests;

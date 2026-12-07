@@ -1,11 +1,14 @@
-//! Regression checks for journal package and sequence planning.
+//! Regression checks for journal records and transaction planning.
 //!
 //! Expected counts cover descriptor-page boundaries. Small rings exercise
 //! exact-end placement and WRAP without allocating journal storage.
 
 use super::super::journal::{
-    plan_package, JournalPackagePlan, JournalPlanError, JournalWrapPlan,
+    plan_package, JournalPackagePlan, JournalPlanError, JournalRestart,
+    JournalRestartError, JournalWrapPlan, JOURNAL_PAGE_SIZE,
 };
+use crate::crypto::Uuid;
+use crate::crypto::checksum::crc32c;
 
 /// Runs journal package geometry, placement, and exhaustion checks.
 ///
@@ -21,6 +24,200 @@ pub(super) fn run() {
 
     crate::sprintln!("[*] CrapFS: journal planning limits");
     test_limits();
+
+    crate::sprintln!("[*] CrapFS: journal restart serialization");
+    test_restart_serialization();
+
+    crate::sprintln!("[*] CrapFS: journal restart validation");
+    test_restart_validation();
+
+    crate::sprintln!("[*] CrapFS: journal restart bounds");
+    test_restart_bounds();
+}
+
+/// Constructs deterministic restart contents for a 2048-page journal replica.
+///
+/// # Returns
+///
+/// Returns a valid checkpoint with a nonempty sequence reservation.
+fn restart_fixture() -> JournalRestart {
+    JournalRestart {
+        journal_uuid: Uuid::from_bytes([
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        ]),
+        generation: 0x0123_4567_89AB_CDEF,
+        ring_page_count: 2046,
+        recovery_start_ring_page: 0x123,
+        expected_sequence: 0x0102_0304_0506_0708,
+        reserved_sequence_upper_bound: 0x0102_0304_0506_0800,
+    }
+}
+
+/// Rechecksums a modified restart fixture with the single-call CRC API.
+///
+/// # Arguments
+///
+/// * `page` - Complete restart page to checksum in place.
+fn seal_restart(page: &mut [u8; JOURNAL_PAGE_SIZE]) {
+    page[80..84].fill(0);
+    let checksum = crc32c(page);
+    page[80..84].copy_from_slice(&checksum.to_le_bytes());
+}
+
+/// Checks restart bytes against a literal layout and independent CRC
+/// composition.
+///
+/// # Panics
+///
+/// Panics if field offsets, byte order, padding, checksum, or parsing is wrong.
+fn test_restart_serialization() {
+    let expected_fields: [u8; 80] = [
+        0x43, 0x52, 0x41, 0x50, 0x4A, 0x52, 0x4E, 0x4C,
+        1, 0, 1, 0, 0, 0, 0, 0,
+        0, 1, 2, 3, 4, 5, 6, 7,
+        8, 9, 10, 11, 12, 13, 14, 15,
+        0xEF, 0xCD, 0xAB, 0x89, 0x67, 0x45, 0x23, 0x01,
+        2, 0, 0, 0, 0, 0, 0, 0,
+        0xFE, 7, 0, 0, 0, 0, 0, 0,
+        0x23, 1, 0, 0, 0, 0, 0, 0,
+        8, 7, 6, 5, 4, 3, 2, 1,
+        0, 8, 6, 5, 4, 3, 2, 1,
+    ];
+
+    let restart = restart_fixture();
+    let mut page = [0xA5; JOURNAL_PAGE_SIZE];
+    restart.write_to(&mut page, 2048).unwrap();
+    assert_eq!(&page[..80], &expected_fields);
+    assert!(page[84..].iter().all(|&byte| byte == 0));
+
+    let stored_crc = [page[80], page[81], page[82], page[83]];
+    page[80..84].fill(0);
+    assert_eq!(stored_crc, crc32c(&page).to_le_bytes());
+
+    page[80..84].copy_from_slice(&stored_crc);
+    assert_eq!(
+        JournalRestart::parse(&page, restart.journal_uuid, 2048),
+        Ok(restart),
+    );
+}
+
+/// Checks damaged pages and checksum-valid records with invalid contents.
+///
+/// # Panics
+///
+/// Panics if invalid records are accepted or return unexpected diagnostics.
+fn test_restart_validation() {
+    use JournalRestartError::*;
+    let restart = restart_fixture();
+    let mut page = [0; JOURNAL_PAGE_SIZE];
+    restart.write_to(&mut page, 2048).unwrap();
+
+    assert_eq!(
+        JournalRestart::parse(&page[..4095], restart.journal_uuid, 2048),
+        Err(InvalidPageSize),
+    );
+    assert_eq!(
+        JournalRestart::parse(&page, Uuid::from_bytes([0xFF; 16]), 2048),
+        Err(WrongJournal),
+    );
+    assert_eq!(
+        JournalRestart::parse(&page, restart.journal_uuid, 2049),
+        Err(InvalidGeometry),
+    );
+
+    for offset in [16, 32, 40, 48, 56, 64, 72, 80, 4095] {
+        page[offset] ^= 1;
+        assert_eq!(
+            JournalRestart::parse(&page, restart.journal_uuid, 2048),
+            Err(ChecksumMismatch),
+        );
+        page[offset] ^= 1;
+    }
+
+    for (offset, value, error) in [
+        (0, b'X', InvalidSignature),
+        (8, 2, UnsupportedVersion(2)),
+        (10, 2, UnexpectedRecordType(2)),
+        (12, 1, UnsupportedFlags(1)),
+        (40, 3, InvalidGeometry),
+        (48, 0, InvalidGeometry),
+        (84, 1, NonzeroReservedBytes),
+        (4095, 1, NonzeroReservedBytes),
+    ] {
+        restart.write_to(&mut page, 2048).unwrap();
+        page[offset] = value;
+        seal_restart(&mut page);
+        assert_eq!(
+            JournalRestart::parse(&page, restart.journal_uuid, 2048),
+            Err(error),
+        );
+    }
+
+    // A correctly checksummed recovery position still must lie inside the ring.
+    restart.write_to(&mut page, 2048).unwrap();
+    page[56..64].copy_from_slice(&2046u64.to_le_bytes());
+    seal_restart(&mut page);
+    assert_eq!(
+        JournalRestart::parse(&page, restart.journal_uuid, 2048),
+        Err(InvalidGeometry),
+    );
+
+    restart.write_to(&mut page, 2048).unwrap();
+    page[64..72].fill(0);
+    seal_restart(&mut page);
+    assert_eq!(
+        JournalRestart::parse(&page, restart.journal_uuid, 2048),
+        Err(InvalidSequenceBounds),
+    );
+}
+
+/// Checks rejected serialization and valid empty/exhausted reservation bounds.
+///
+/// # Panics
+///
+/// Panics if invalid output changes or valid sequence boundaries are rejected.
+fn test_restart_bounds() {
+    use JournalRestartError::*;
+    let restart = restart_fixture();
+    let mut page = [0xA5; JOURNAL_PAGE_SIZE];
+    assert_eq!(restart.write_to(&mut page[..4095], 2048), Err(InvalidPageSize));
+
+    for capacity in [0, 2, u64::MAX] {
+        assert_eq!(restart.write_to(&mut page, capacity), Err(InvalidGeometry));
+        assert!(page.iter().all(|&byte| byte == 0xA5));
+    }
+
+    for (invalid, error) in [
+        (JournalRestart { ring_page_count: 0, ..restart }, InvalidGeometry),
+        (JournalRestart { recovery_start_ring_page: 2046, ..restart },
+            InvalidGeometry),
+        (JournalRestart { expected_sequence: 0, ..restart },
+            InvalidSequenceBounds),
+        (JournalRestart { reserved_sequence_upper_bound: 0, ..restart },
+            InvalidSequenceBounds),
+        (JournalRestart {
+            expected_sequence: restart.reserved_sequence_upper_bound + 1,
+            ..restart
+        }, InvalidSequenceBounds),
+    ] {
+        assert_eq!(invalid.write_to(&mut page, 2048), Err(error));
+        assert!(page.iter().all(|&byte| byte == 0xA5));
+    }
+
+    for sequence in [1, u64::MAX] {
+        let boundary = JournalRestart {
+            generation: 0,
+            recovery_start_ring_page: 0,
+            expected_sequence: sequence,
+            reserved_sequence_upper_bound: sequence,
+            ..restart
+        };
+        boundary.write_to(&mut page, 2048).unwrap();
+        assert_eq!(
+            JournalRestart::parse(&page, boundary.journal_uuid, 2048),
+            Ok(boundary),
+        );
+    }
 }
 
 /// Checks manifest boundaries and marker indexes against fixed expected counts.

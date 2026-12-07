@@ -1,4 +1,4 @@
-//! Journal package geometry and sequence planning.
+//! CrapFS journal records and transaction planning.
 //!
 //! A transaction package contains manifest pages, raw before-image pages,
 //! PREPARED, and COMMIT, in that order. Packages occupy contiguous ring pages.
@@ -14,6 +14,277 @@
 //! The journal engine must establish reusable space and durably reserve the
 //! sequence range before writing a plan. Returned plans are internal values,
 //! whose fields callers must treat as read-only.
+
+use crate::crypto::Uuid;
+use crate::crypto::checksum::Crc32c;
+use super::codec::*;
+
+/// Size of each journal page, in bytes.
+pub(super) const JOURNAL_PAGE_SIZE: usize = 4096;
+
+/// Signature shared by journal record headers.
+const JOURNAL_SIGNATURE: [u8; 8] = *b"CRAPJRNL";
+
+/// Initial journal record format version.
+const JOURNAL_VERSION: u16 = 1;
+
+/// Record type identifying a restart page.
+const RESTART_TYPE: u16 = 1;
+
+/// Journal-relative page at which the ring begins, after restart A and B.
+const RING_START_PAGE: u64 = 2;
+
+/// Byte offset of the restart page's four-byte CRC32C field.
+const RESTART_CHECKSUM_OFFSET: usize = 80;
+
+/// Errors encountered while parsing or serializing journal restart pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum JournalRestartError {
+    /// Input or output does not contain exactly one journal page.
+    InvalidPageSize,
+
+    /// Signature does not identify a journal record.
+    InvalidSignature,
+
+    /// Record version is unsupported.
+    UnsupportedVersion(u16),
+
+    /// Record type does not identify a restart page.
+    UnexpectedRecordType(u16),
+
+    /// Record contains unsupported flags.
+    UnsupportedFlags(u32),
+
+    /// Calculated and stored page checksums differ.
+    ChecksumMismatch,
+
+    /// At least one reserved byte is nonzero.
+    NonzeroReservedBytes,
+
+    /// Record belongs to a different journal than the caller expects.
+    WrongJournal,
+
+    /// Ring geometry disagrees with its allocation or recovery position.
+    InvalidGeometry,
+
+    /// Sequence values are zero or the recovery sequence exceeds the bound.
+    InvalidSequenceBounds,
+
+    /// A checked field access failed within the fixed page layout.
+    FieldAccess(CodecError),
+}
+
+impl From<CodecError> for JournalRestartError {
+    /// Preserves a checked field-access error in restart diagnostics.
+    ///
+    /// # Arguments
+    ///
+    /// * `error` - Error returned by a byte codec.
+    ///
+    /// # Returns
+    ///
+    /// Returns the corresponding restart field-access error.
+    fn from(error: CodecError) -> Self {
+        Self::FieldAccess(error)
+    }
+}
+
+/// Recovery checkpoint and sequence reservation recorded by a restart page.
+///
+/// Restart A and B, in both physical journal replicas, serialize identical
+/// contents. There is no copy-specific field. The publisher must flush A in
+/// both replicas, then B in both replicas, before reusing retired ring space.
+/// Serialization alone does not publish or make a checkpoint durable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct JournalRestart {
+    /// Journal identity in canonical UUID byte order.
+    pub journal_uuid: Uuid,
+
+    /// Checkpoint generation used when selecting restart pages.
+    pub generation: u64,
+
+    /// Ring capacity excluding the two restart pages.
+    pub ring_page_count: u64,
+
+    /// Ring-relative page at which recovery begins.
+    pub recovery_start_ring_page: u64,
+
+    /// Nonzero sequence expected at the recovery-start position.
+    pub expected_sequence: u64,
+
+    /// Exclusive upper bound of the persisted sequence reservation.
+    pub reserved_sequence_upper_bound: u64,
+}
+
+impl JournalRestart {
+    /// Serializes a validated restart record into a zero-padded memory page.
+    ///
+    /// Size, geometry, and sequence bounds are validated before modifying the
+    /// output. Generation and sequence values are supplied unchanged.
+    ///
+    /// # Arguments
+    ///
+    /// * `page`               - Destination containing exactly 4096 bytes.
+    /// * `journal_page_count` - Allocated pages per replica, including
+    ///   restarts.
+    ///
+    /// # Returns
+    ///
+    /// Returns success after serialization and checksumming, or a validation
+    /// error. Size and semantic validation errors leave the output unchanged.
+    pub fn write_to(
+        &self,
+        page: &mut [u8],
+        journal_page_count: u64,
+    ) -> Result<(), JournalRestartError> {
+        let page: &mut [u8; JOURNAL_PAGE_SIZE] = page
+            .try_into()
+            .map_err(|_| JournalRestartError::InvalidPageSize)?;
+        self.validate(journal_page_count)?;
+
+        page.fill(0);
+        write_bytes(page, 0, &JOURNAL_SIGNATURE)?;
+        write_u16(page, 8, JOURNAL_VERSION)?;
+        write_u16(page, 10, RESTART_TYPE)?;
+        write_bytes(page, 16, self.journal_uuid.as_bytes())?;
+        write_u64(page, 32, self.generation)?;
+        write_u64(page, 40, RING_START_PAGE)?;
+        write_u64(page, 48, self.ring_page_count)?;
+        write_u64(page, 56, self.recovery_start_ring_page)?;
+        write_u64(page, 64, self.expected_sequence)?;
+        write_u64(page, 72, self.reserved_sequence_upper_bound)?;
+
+        let checksum = restart_checksum(page);
+        write_u32(page, RESTART_CHECKSUM_OFFSET, checksum)?;
+
+        Ok(())
+    }
+
+    /// Parses a restart page against the expected journal and allocation.
+    ///
+    /// The caller supplies identity and capacity from validated bootstrap
+    /// contents. A valid checksum alone does not establish record membership.
+    ///
+    /// # Arguments
+    ///
+    /// * `page`                  - Complete serialized restart page.
+    /// * `expected_journal_uuid` - Journal identity expected by the caller.
+    /// * `journal_page_count`    - Allocated pages per replica, including
+    ///   restarts.
+    ///
+    /// # Returns
+    ///
+    /// Returns validated restart contents, or a specific validation error.
+    pub fn parse(
+        page: &[u8],
+        expected_journal_uuid: Uuid,
+        journal_page_count: u64,
+    ) -> Result<Self, JournalRestartError> {
+        let page: &[u8; JOURNAL_PAGE_SIZE] = page
+            .try_into()
+            .map_err(|_| JournalRestartError::InvalidPageSize)?;
+
+        if read_bytes::<8>(page, 0)? != JOURNAL_SIGNATURE {
+            return Err(JournalRestartError::InvalidSignature);
+        }
+
+        let version = read_u16(page, 8)?;
+        if version != JOURNAL_VERSION {
+            return Err(JournalRestartError::UnsupportedVersion(version));
+        }
+
+        let record_type = read_u16(page, 10)?;
+        if record_type != RESTART_TYPE {
+            return Err(JournalRestartError::UnexpectedRecordType(record_type));
+        }
+
+        let flags = read_u32(page, 12)?;
+        if flags != 0 {
+            return Err(JournalRestartError::UnsupportedFlags(flags));
+        }
+
+        if read_u32(page, RESTART_CHECKSUM_OFFSET)? != restart_checksum(page) {
+            return Err(JournalRestartError::ChecksumMismatch);
+        }
+
+        if page[84..].iter().any(|&byte| byte != 0) {
+            return Err(JournalRestartError::NonzeroReservedBytes);
+        }
+
+        if read_u64(page, 40)? != RING_START_PAGE {
+            return Err(JournalRestartError::InvalidGeometry);
+        }
+
+        let restart = Self {
+            journal_uuid: Uuid::from_bytes(read_bytes::<16>(page, 16)?),
+            generation: read_u64(page, 32)?,
+            ring_page_count: read_u64(page, 48)?,
+            recovery_start_ring_page: read_u64(page, 56)?,
+            expected_sequence: read_u64(page, 64)?,
+            reserved_sequence_upper_bound: read_u64(page, 72)?,
+        };
+
+        if restart.journal_uuid != expected_journal_uuid {
+            return Err(JournalRestartError::WrongJournal);
+        }
+
+        restart.validate(journal_page_count)?;
+        Ok(restart)
+    }
+
+    /// Checks ring geometry and the checkpoint's sequence reservation bounds.
+    ///
+    /// Equality between expected sequence and the exclusive upper bound is
+    /// valid: no sequence remains in that reservation at the recovery boundary.
+    /// This also permits retaining an exhausted checkpoint without wrapping.
+    ///
+    /// # Arguments
+    ///
+    /// * `journal_page_count` - Actual allocated pages in one journal replica.
+    ///
+    /// # Returns
+    ///
+    /// Returns success, or an invalid-geometry/sequence-bounds error.
+    fn validate(
+        &self,
+        journal_page_count: u64,
+    ) -> Result<(), JournalRestartError> {
+        if journal_page_count <= RING_START_PAGE
+            || journal_page_count.checked_mul(JOURNAL_PAGE_SIZE as u64)
+                .is_none()
+            || self.ring_page_count != journal_page_count - RING_START_PAGE
+            || self.recovery_start_ring_page >= self.ring_page_count
+        {
+            return Err(JournalRestartError::InvalidGeometry);
+        }
+
+        if self.expected_sequence == 0
+            || self.reserved_sequence_upper_bound == 0
+            || self.expected_sequence > self.reserved_sequence_upper_bound
+        {
+            return Err(JournalRestartError::InvalidSequenceBounds);
+        }
+
+        Ok(())
+    }
+}
+
+/// Calculates restart CRC32C with its stored checksum field treated as zero.
+///
+/// # Arguments
+///
+/// * `page` - Complete restart page.
+///
+/// # Returns
+///
+/// Returns the checksum without copying or modifying the page.
+fn restart_checksum(page: &[u8; JOURNAL_PAGE_SIZE]) -> u32 {
+    let mut checksum = Crc32c::new();
+    checksum.update(&page[..RESTART_CHECKSUM_OFFSET]);
+    checksum.update(&[0; 4]);
+    checksum.update(&page[RESTART_CHECKSUM_OFFSET + 4..]);
+    checksum.finalize()
+}
 
 /// Before-image descriptors per 4096-byte manifest page.
 ///

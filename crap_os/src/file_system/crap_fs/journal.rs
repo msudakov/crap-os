@@ -269,6 +269,204 @@ impl JournalRestart {
     }
 }
 
+/// Physical restart-page location within the replicated journal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum JournalRestartLocation {
+    /// Restart A at page zero of journal replica A.
+    ReplicaARestartA,
+
+    /// Restart B at page one of journal replica A.
+    ReplicaARestartB,
+
+    /// Restart A at page zero of journal replica B.
+    ReplicaBRestartA,
+
+    /// Restart B at page one of journal replica B.
+    ReplicaBRestartB,
+}
+
+/// Fixed ordering used by restart selection inputs and per-page diagnostics.
+const RESTART_LOCATIONS: [JournalRestartLocation; 4] = [
+    JournalRestartLocation::ReplicaARestartA,
+    JournalRestartLocation::ReplicaARestartB,
+    JournalRestartLocation::ReplicaBRestartA,
+    JournalRestartLocation::ReplicaBRestartB,
+];
+
+/// Reason a physical restart page could not supply usable contents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum JournalRestartReadError {
+    /// The caller could not read the page from its device location.
+    Unreadable,
+
+    /// The page failed parsing or validation against the expected journal.
+    Invalid(JournalRestartError),
+}
+
+/// Condition of a physical page relative to the selected checkpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum JournalRestartPageStatus {
+    /// Page contains exactly the selected checkpoint.
+    Matching,
+
+    /// Page is valid but contains an older checkpoint.
+    OlderGeneration {
+        /// Checkpoint generation found on this page.
+        generation: u64,
+    },
+
+    /// Page could not supply a valid checkpoint.
+    Unusable(JournalRestartReadError),
+}
+
+/// Selected recovery checkpoint and the condition of all four physical pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct JournalRestartSelection {
+    /// Highest-generation validated checkpoint.
+    pub restart: JournalRestart,
+
+    /// Physical page supplying the selected contents.
+    pub source: JournalRestartLocation,
+
+    /// Statuses in replica-A restart-A/B, then replica-B restart-A/B order.
+    pub page_status: [JournalRestartPageStatus; 4],
+}
+
+impl JournalRestartSelection {
+    /// Reports whether any physical restart page needs repair or
+    /// synchronization.
+    ///
+    /// A usable checkpoint permits recovery, but does not authorize ordinary
+    /// mutations through degraded journal storage. Recovery and controlled
+    /// repair must establish the required redundancy before normal writes.
+    /// Failed repair must remain visible to the caller.
+    ///
+    /// # Returns
+    ///
+    /// Returns false only when all four pages contain the selected checkpoint.
+    pub fn needs_repair(&self) -> bool {
+        self.page_status.iter().any(|status| {
+            !matches!(status, JournalRestartPageStatus::Matching)
+        })
+    }
+}
+
+/// Errors encountered while selecting a recovery checkpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum JournalRestartSelectionError {
+    /// No physical restart page supplied a usable checkpoint.
+    NoUsablePage {
+        /// Failures in the same fixed order as the selection inputs.
+        failures: [JournalRestartReadError; 4],
+    },
+
+    /// Two valid pages disagree despite declaring the same generation.
+    ConflictingPages {
+        /// Generation claimed by both conflicting pages.
+        generation: u64,
+
+        /// First conflicting physical location.
+        first: JournalRestartLocation,
+
+        /// Second conflicting physical location.
+        second: JournalRestartLocation,
+    },
+}
+
+/// Selects the authoritative checkpoint across all physical restart pages.
+///
+/// Every available page is validated against the same journal identity and
+/// allocation. Any same-generation disagreement is rejected, including among
+/// older pages when a newer valid checkpoint exists. Otherwise, the highest
+/// generation wins. Matching candidates use the first location in input order.
+///
+/// Selection performs no I/O, checkpoint publication, counter advancement, or
+/// repair. It does not choose a whole journal replica for later recovery reads.
+///
+/// # Arguments
+///
+/// * `pages`                 - Replica-A restart-A/B, then replica-B
+///   restart-A/B page buffers. `None` indicates a failed read of that location.
+/// * `expected_journal_uuid` - Identity from validated bootstrap contents.
+/// * `journal_page_count`    - Allocated pages per replica, including restarts.
+///
+/// # Returns
+///
+/// Returns selected contents, their source, and all page statuses. Returns
+/// individual failures if no page is usable, or locations of conflicting pages.
+pub(super) fn select_restart(
+    pages: [Option<&[u8]>; 4],
+    expected_journal_uuid: Uuid,
+    journal_page_count: u64,
+) -> Result<JournalRestartSelection, JournalRestartSelectionError> {
+    let parsed = pages.map(|page| {
+        page.ok_or(JournalRestartReadError::Unreadable).and_then(|page| {
+            JournalRestart::parse(page, expected_journal_uuid, journal_page_count)
+                .map_err(JournalRestartReadError::Invalid)
+        })
+    });
+
+    let mut failures = [JournalRestartReadError::Unreadable; 4];
+    let mut selected: Option<(usize, JournalRestart)> = None;
+
+    for (index, result) in parsed.iter().enumerate() {
+        match *result {
+            Ok(candidate) => {
+                match selected {
+                    None => selected = Some((index, candidate)),
+                    Some((_, current))
+                        if candidate.generation > current.generation => {
+                            selected = Some((index, candidate));
+                    }
+                    _ => {}
+                }
+            }
+            Err(error) => failures[index] = error,
+        }
+    }
+
+    let Some((source_index, restart)) = selected else {
+        return Err(JournalRestartSelectionError::NoUsablePage { failures });
+    };
+
+    // Check every valid pair, not only pages matching the winning generation.
+    for first in 0..parsed.len() {
+        if let Ok(a) = parsed[first] {
+            for second in first + 1..parsed.len() {
+                if let Ok(b) = parsed[second] {
+                    if a.generation == b.generation && a != b {
+                        return Err(
+                            JournalRestartSelectionError::ConflictingPages {
+                                generation: a.generation,
+                                first: RESTART_LOCATIONS[first],
+                                second: RESTART_LOCATIONS[second],
+                            }
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let page_status = parsed.map(|result| {
+        match result {
+            Ok(candidate) if candidate.generation == restart.generation => {
+                JournalRestartPageStatus::Matching
+            }
+            Ok(candidate) => JournalRestartPageStatus::OlderGeneration {
+                generation: candidate.generation,
+            },
+            Err(error) => JournalRestartPageStatus::Unusable(error),
+        }
+    });
+
+    Ok(JournalRestartSelection {
+        restart,
+        source: RESTART_LOCATIONS[source_index],
+        page_status,
+    })
+}
+
 /// Calculates restart CRC32C with its stored checksum field treated as zero.
 ///
 /// # Arguments

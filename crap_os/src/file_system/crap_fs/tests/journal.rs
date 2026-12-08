@@ -4,17 +4,19 @@
 //! exact-end placement and WRAP without allocating journal storage.
 
 use super::super::journal::{
-    plan_package, JournalPackagePlan, JournalPlanError, JournalRestart,
-    JournalRestartError, JournalWrapPlan, JOURNAL_PAGE_SIZE,
+    plan_package, select_restart, JournalPackagePlan, JournalPlanError,
+    JournalRestart, JournalRestartError, JournalRestartLocation,
+    JournalRestartPageStatus, JournalRestartReadError,
+    JournalRestartSelectionError, JournalWrapPlan, JOURNAL_PAGE_SIZE,
 };
 use crate::crypto::Uuid;
 use crate::crypto::checksum::crc32c;
 
-/// Runs journal package geometry, placement, and exhaustion checks.
+/// Runs journal planning and restart-record regression checks.
 ///
 /// # Panics
 ///
-/// Panics if any planning assertion fails.
+/// Panics if any journal regression assertion fails.
 pub(super) fn run() {
     crate::sprintln!("[*] CrapFS: journal package geometry");
     test_package_geometry();
@@ -33,6 +35,181 @@ pub(super) fn run() {
 
     crate::sprintln!("[*] CrapFS: journal restart bounds");
     test_restart_bounds();
+
+    crate::sprintln!("[*] CrapFS: journal restart selection");
+    test_restart_selection();
+
+    crate::sprintln!("[*] CrapFS: journal restart selection failures");
+    test_restart_selection_failures();
+}
+
+/// Checks all survivor locations and combinations of old/new checkpoints.
+///
+/// # Panics
+///
+/// Panics if selection loses its source, page statuses, or repair indication.
+fn test_restart_selection() {
+    use JournalRestartLocation::*;
+    use JournalRestartPageStatus::{Matching, OlderGeneration, Unusable};
+    use JournalRestartReadError::Unreadable;
+
+    let locations = [
+        ReplicaARestartA, ReplicaARestartB,
+        ReplicaBRestartA, ReplicaBRestartB,
+    ];
+    let older = JournalRestart { generation: 0, ..restart_fixture() };
+    let newer = JournalRestart {
+        generation: u64::MAX,
+        recovery_start_ring_page: older.recovery_start_ring_page + 1,
+        ..older
+    };
+    let mut old_page = [0; JOURNAL_PAGE_SIZE];
+    let mut new_page = [0; JOURNAL_PAGE_SIZE];
+    older.write_to(&mut old_page, 2048).unwrap();
+    newer.write_to(&mut new_page, 2048).unwrap();
+
+    let matching = select_restart(
+        [Some(&old_page[..]); 4], older.journal_uuid, 2048,
+    ).unwrap();
+    assert_eq!(matching.restart, older);
+    assert_eq!(matching.source, ReplicaARestartA);
+    assert_eq!(matching.page_status, [Matching; 4]);
+    assert!(!matching.needs_repair());
+
+    // Every physical location must work as the sole surviving checkpoint.
+    for survivor in 0..4 {
+        let mut pages = [None; 4];
+        pages[survivor] = Some(&old_page[..]);
+        let selected = select_restart(pages, older.journal_uuid, 2048).unwrap();
+        assert_eq!(selected.restart, older);
+        assert_eq!(selected.source, locations[survivor]);
+        let mut expected = [Unusable(Unreadable); 4];
+        expected[survivor] = Matching;
+        assert_eq!(selected.page_status, expected);
+        assert!(selected.needs_repair());
+    }
+
+    // Exercise every nonempty combination of locations containing the newer
+    // state.
+    for newer_mask in 1u8..16 {
+        let mut pages = [Some(&old_page[..]); 4];
+        let mut expected = [OlderGeneration { generation: 0 }; 4];
+        for index in 0..4 {
+            if newer_mask & (1 << index) != 0 {
+                pages[index] = Some(&new_page[..]);
+                expected[index] = Matching;
+            }
+        }
+        let selected = select_restart(pages, older.journal_uuid, 2048).unwrap();
+        assert_eq!(selected.restart, newer);
+        assert_eq!(
+            selected.source,
+            locations[newer_mask.trailing_zeros() as usize],
+        );
+        assert_eq!(selected.page_status, expected);
+        assert_eq!(selected.needs_repair(), newer_mask != 15);
+    }
+
+    old_page[80] ^= 1;
+    let selected = select_restart(
+        [Some(&old_page[..]), Some(&new_page[..]), None, Some(&new_page[..])],
+        newer.journal_uuid,
+        2048,
+    ).unwrap();
+    assert_eq!(selected.source, ReplicaARestartB);
+    assert_eq!(
+        selected.page_status,
+        [
+            Unusable(JournalRestartReadError::Invalid(
+                JournalRestartError::ChecksumMismatch,
+            )),
+            Matching,
+            Unusable(Unreadable),
+            Matching,
+        ],
+    );
+    assert!(selected.needs_repair());
+}
+
+/// Checks unusable-page diagnostics and conflicts at every pair of locations.
+///
+/// # Panics
+///
+/// Panics if conflicts are hidden by newer pages or failure details are lost.
+fn test_restart_selection_failures() {
+    use JournalRestartLocation::*;
+    use JournalRestartReadError::{Invalid, Unreadable};
+    use JournalRestartSelectionError::{ConflictingPages, NoUsablePage};
+
+    let restart = restart_fixture();
+    let locations = [
+        ReplicaARestartA, ReplicaARestartB,
+        ReplicaBRestartA, ReplicaBRestartB,
+    ];
+    let mut page = [0; JOURNAL_PAGE_SIZE];
+    let mut conflicting_page = [0; JOURNAL_PAGE_SIZE];
+    restart.write_to(&mut page, 2048).unwrap();
+    let conflicting = JournalRestart {
+        recovery_start_ring_page: restart.recovery_start_ring_page + 1,
+        ..restart
+    };
+    conflicting.write_to(&mut conflicting_page, 2048).unwrap();
+
+    assert_eq!(
+        select_restart([None; 4], restart.journal_uuid, 2048),
+        Err(NoUsablePage { failures: [Unreadable; 4] }),
+    );
+
+    for first in 0..4 {
+        for second in first + 1..4 {
+            let mut pages = [None; 4];
+            pages[first] = Some(&page[..]);
+            pages[second] = Some(&conflicting_page[..]);
+            assert_eq!(
+                select_restart(pages, restart.journal_uuid, 2048),
+                Err(ConflictingPages {
+                    generation: restart.generation,
+                    first: locations[first],
+                    second: locations[second],
+                }),
+            );
+        }
+    }
+
+    // Contradictory older checkpoints remain an error despite a newer survivor.
+    let newer = JournalRestart {generation: restart.generation + 1, ..restart};
+    let mut newer_page = [0; JOURNAL_PAGE_SIZE];
+    newer.write_to(&mut newer_page, 2048).unwrap();
+    assert_eq!(
+        select_restart(
+            [Some(&page[..]), Some(&newer_page[..]),
+             Some(&conflicting_page[..]), None],
+            restart.journal_uuid,
+            2048,
+        ),
+        Err(ConflictingPages {
+            generation: restart.generation,
+            first: ReplicaARestartA,
+            second: ReplicaBRestartA,
+        }),
+    );
+
+    page[80] ^= 1;
+    assert_eq!(
+        select_restart(
+            [None, Some(&page[..]), None, Some(&page[..])],
+            restart.journal_uuid,
+            2048,
+        ),
+        Err(NoUsablePage {
+            failures: [
+                Unreadable,
+                Invalid(JournalRestartError::ChecksumMismatch),
+                Unreadable,
+                Invalid(JournalRestartError::ChecksumMismatch),
+            ],
+        }),
+    );
 }
 
 /// Constructs deterministic restart contents for a 2048-page journal replica.

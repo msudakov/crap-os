@@ -17,6 +17,8 @@
 
 use crate::crypto::Uuid;
 use crate::crypto::checksum::Crc32c;
+use crate::file_system::virtual_fs::driver::BlockDevice;
+use super::bootstrap::{Bootstrap, BootstrapError};
 use super::codec::*;
 
 /// Size of each journal page, in bytes.
@@ -373,6 +375,92 @@ pub(super) enum JournalRestartSelectionError {
     },
 }
 
+/// Errors encountered while discovering restart pages through a block device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum JournalRestartDiscoveryError {
+    /// Device logical blocks do not match the supported journal page size.
+    UnsupportedBlockSize {
+        /// Logical block size reported by the device, in bytes.
+        block_size_bytes: u32,
+    },
+
+    /// Device capacity cannot be represented as a byte length.
+    InvalidDeviceSize {
+        /// Logical block count reported by the device.
+        block_count: u64,
+    },
+
+    /// Bootstrap geometry does not safely describe this device.
+    InvalidBootstrap(BootstrapError),
+
+    /// Available restart pages could not supply an authoritative checkpoint.
+    Selection(JournalRestartSelectionError),
+}
+
+/// Reads and selects restart pages from both journal replicas.
+///
+/// Bootstrap geometry is rechecked against the opened device before following
+/// its journal references. Each replica starts with restart A at page zero and
+/// restart B at page one. All four reads are attempted independently.
+///
+/// One page-sized buffer is reused after each successful read is parsed into
+/// owned fields. Failed-read buffers are ignored. The operation allocates no
+/// heap storage and performs no writes, flushes, repairs, or recovery replay.
+///
+/// # Arguments
+///
+/// * `device`    - Volume device with stable geometry during this operation.
+/// * `bootstrap` - Validated bootstrap identifying the selected journal
+///   arrangement. Its arrangement must remain stable while these pages are
+///   read.
+///
+/// # Returns
+///
+/// Returns the selected checkpoint and all four page statuses, or a device,
+/// bootstrap-geometry, or selection error. Callers must retain repair status.
+pub(super) fn read_restart(
+    device: &dyn BlockDevice,
+    bootstrap: &Bootstrap,
+) -> Result<JournalRestartSelection, JournalRestartDiscoveryError> {
+    let block_size_bytes = device.block_size();
+    if block_size_bytes != JOURNAL_PAGE_SIZE as u32 {
+        return Err(JournalRestartDiscoveryError::UnsupportedBlockSize {
+            block_size_bytes,
+        });
+    }
+
+    let block_count = device.block_count();
+    let volume_size_bytes = block_count
+        .checked_mul(JOURNAL_PAGE_SIZE as u64)
+        .ok_or(JournalRestartDiscoveryError::InvalidDeviceSize {block_count})?;
+    bootstrap.validate_geometry(volume_size_bytes)
+        .map_err(JournalRestartDiscoveryError::InvalidBootstrap)?;
+
+    // Validated regions contain at least three pages and lie within the volume,
+    // so adding one to either starting cluster cannot overflow or escape it.
+    let blocks = [
+        bootstrap.journal_a,
+        bootstrap.journal_a + 1,
+        bootstrap.journal_b,
+        bootstrap.journal_b + 1,
+    ];
+    let mut parsed = [Err(JournalRestartReadError::Unreadable); 4];
+    let mut page = [0u8; JOURNAL_PAGE_SIZE];
+    for (index, &block_number) in blocks.iter().enumerate() {
+        parsed[index] = match device.read_block(block_number, &mut page) {
+            Ok(()) => JournalRestart::parse(
+                &page,
+                bootstrap.journal_uuid,
+                bootstrap.journal_page_count,
+            ).map_err(JournalRestartReadError::Invalid),
+            Err(_) => Err(JournalRestartReadError::Unreadable),
+        };
+    }
+
+    select_parsed_restart(parsed).map_err(
+        JournalRestartDiscoveryError::Selection)
+}
+
 /// Selects the authoritative checkpoint across all physical restart pages.
 ///
 /// Every available page is validated against the same journal identity and
@@ -405,6 +493,27 @@ pub(super) fn select_restart(
                 .map_err(JournalRestartReadError::Invalid)
         })
     });
+    select_parsed_restart(parsed)
+}
+
+/// Applies generation and conflict rules to independently parsed restart pages.
+///
+/// Both buffer-based selection and device discovery use this decision path.
+/// Successful inputs must have been validated against the same journal identity
+/// and allocation before calling this helper.
+///
+/// # Arguments
+///
+/// * `parsed` - Results in replica-A restart-A/B, then replica-B restart-A/B
+///   order.
+///
+/// # Returns
+///
+/// Returns the authoritative checkpoint and page statuses, or a selection
+/// error.
+fn select_parsed_restart(
+    parsed: [Result<JournalRestart, JournalRestartReadError>; 4],
+) -> Result<JournalRestartSelection, JournalRestartSelectionError> {
 
     let mut failures = [JournalRestartReadError::Unreadable; 4];
     let mut selected: Option<(usize, JournalRestart)> = None;

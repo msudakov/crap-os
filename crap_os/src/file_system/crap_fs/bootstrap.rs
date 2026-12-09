@@ -275,7 +275,7 @@ impl Bootstrap {
     /// # Returns
     ///
     /// Returns success for bounded, disjoint regions, or a geometry error.
-    fn validate_geometry(
+    pub(super) fn validate_geometry(
         &self,
         opened_volume_size_bytes: u64,
     ) -> Result<(), BootstrapError> {

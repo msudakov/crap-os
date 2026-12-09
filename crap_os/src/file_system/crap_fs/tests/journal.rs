@@ -4,11 +4,16 @@
 //! exact-end placement and WRAP without allocating journal storage.
 
 use super::super::journal::{
-    plan_package, select_restart, JournalPackagePlan, JournalPlanError,
+    plan_package, read_restart, select_restart, JournalPackagePlan,
     JournalRestart, JournalRestartError, JournalRestartLocation,
-    JournalRestartPageStatus, JournalRestartReadError,
-    JournalRestartSelectionError, JournalWrapPlan, JOURNAL_PAGE_SIZE,
+    JournalRestartPageStatus, JournalRestartReadError, JournalPlanError,
+    JournalRestartDiscoveryError, JournalRestartSelectionError, JournalWrapPlan,
+    JOURNAL_PAGE_SIZE,
 };
+use super::super::bootstrap::{Bootstrap, BootstrapError};
+use super::block_device::{IoOperation, TestBlockDevice};
+use crate::file_system::virtual_fs::driver::BlockDevice;
+use crate::file_system::virtual_fs::types::FileSystemError;
 use crate::crypto::Uuid;
 use crate::crypto::checksum::crc32c;
 
@@ -41,6 +46,228 @@ pub(super) fn run() {
 
     crate::sprintln!("[*] CrapFS: journal restart selection failures");
     test_restart_selection_failures();
+
+    crate::sprintln!("[*] CrapFS: journal restart device discovery");
+    test_restart_device_discovery();
+
+    crate::sprintln!("[*] CrapFS: journal restart device failures");
+    test_restart_device_failures();
+
+    crate::sprintln!("[*] CrapFS: journal restart device context");
+    test_restart_device_context();
+}
+
+/// Creates sparse storage with four durable restart pages and valid geometry.
+///
+/// # Returns
+///
+/// Returns the device and its bootstrap arrangement. Bootstrap pages themselves
+/// are not written; this fixture exercises the subsequent restart-read stage.
+///
+/// # Panics
+///
+/// Panics if restart serialization or fixture initialization fails.
+fn restart_device() -> (TestBlockDevice, Bootstrap) {
+    let restart = restart_fixture();
+    let device = TestBlockDevice::new(262_144);
+    let bootstrap = Bootstrap {
+        volume_uuid: Uuid::from_bytes([0xAA; 16]),
+        generation: 1,
+        volume_size_bytes: 0x4000_0000,
+        catalog_a: 32,
+        catalog_b: 196_608,
+        journal_uuid: restart.journal_uuid,
+        journal_a: 256,
+        journal_b: 131_072,
+        journal_page_count: 2048,
+    };
+    let mut page = [0; JOURNAL_PAGE_SIZE];
+    restart.write_to(&mut page, 2048).unwrap();
+
+    // Literal addresses independently specify this fixture's physical layout.
+    for block in [256, 257, 131_072, 131_073] {
+        device.write_block(block, &page).unwrap();
+    }
+    device.flush().unwrap();
+    device.crash();
+    (device, bootstrap)
+}
+
+/// Checks durable discovery, torn restart writes, and newer checkpoint
+/// selection.
+///
+/// # Panics
+///
+/// Panics if discovery loses diagnostics or performs unexpected writes/flushes.
+fn test_restart_device_discovery() {
+    use JournalRestartLocation::{ReplicaARestartA, ReplicaBRestartA};
+    use JournalRestartPageStatus::{Matching, OlderGeneration, Unusable};
+    use JournalRestartReadError::Invalid;
+
+    let (device, bootstrap) = restart_device();
+    let restart = restart_fixture();
+    let selected = read_restart(&device, &bootstrap).unwrap();
+    assert_eq!(selected.restart, restart);
+    assert_eq!(selected.source, ReplicaARestartA);
+    assert_eq!(selected.page_status, [Matching; 4]);
+    assert!(!selected.needs_repair());
+
+    let newer = JournalRestart {
+        generation: restart.generation + 1,
+        recovery_start_ring_page: restart.recovery_start_ring_page + 1,
+        ..restart
+    };
+    let mut page = [0; JOURNAL_PAGE_SIZE];
+    newer.write_to(&mut page, 2048).unwrap();
+    device.write_block(131_072, &page).unwrap();
+    device.persist_bytes(131_072, 32, 8).unwrap();
+    device.crash();
+
+    let selected = read_restart(&device, &bootstrap).unwrap();
+    assert_eq!(selected.restart, restart);
+    assert_eq!(
+        selected.page_status,
+        [
+            Matching,
+            Matching,
+            Unusable(Invalid(JournalRestartError::ChecksumMismatch)),
+            Matching,
+        ],
+    );
+    assert!(selected.needs_repair());
+
+    device.write_block(131_072, &page).unwrap();
+    device.flush().unwrap();
+    device.crash();
+    device.fail_next(IoOperation::Write);
+    device.fail_next(IoOperation::Flush);
+
+    let selected = read_restart(&device, &bootstrap).unwrap();
+    assert_eq!(selected.restart, newer);
+    assert_eq!(selected.source, ReplicaBRestartA);
+    assert_eq!(
+        selected.page_status,
+        [
+            OlderGeneration { generation: restart.generation },
+            OlderGeneration { generation: restart.generation },
+            Matching,
+            OlderGeneration { generation: restart.generation },
+        ],
+    );
+    assert!(selected.needs_repair());
+    assert_eq!(device.resident_page_count(), 4);
+
+    // Discovery must leave both scheduled mutation faults unconsumed.
+    assert_eq!(
+        device.write_block(256, &page),
+        Err(FileSystemError::DiskWriteError),
+    );
+    assert_eq!(device.flush(), Err(FileSystemError::DiskWriteError));
+}
+
+/// Checks independent read failures and every physical sole-survivor location.
+///
+/// # Panics
+///
+/// Panics if discovery skips a location or parses stale bytes after a failed
+/// read.
+fn test_restart_device_failures() {
+    use JournalRestartLocation::*;
+    use JournalRestartPageStatus::{Matching, Unusable};
+    use JournalRestartReadError::{Invalid, Unreadable};
+    let locations = [
+        ReplicaARestartA, ReplicaARestartB,
+        ReplicaBRestartA, ReplicaBRestartB,
+    ];
+    let blocks = [256, 257, 131_072, 131_073];
+    let (device, bootstrap) = restart_device();
+    let restart = restart_fixture();
+
+    for failed in 0..4 {
+        device.fail_read_at(blocks[failed]);
+        let selected = read_restart(&device, &bootstrap).unwrap();
+        assert_eq!(selected.restart, restart);
+        assert_eq!(selected.source, locations[if failed == 0 { 1 } else { 0 }]);
+        let mut expected = [Matching; 4];
+        expected[failed] = Unusable(Unreadable);
+        assert_eq!(selected.page_status, expected);
+        assert!(selected.needs_repair());
+        assert!(!read_restart(&device, &bootstrap).unwrap().needs_repair());
+    }
+
+    let mut page = [0; JOURNAL_PAGE_SIZE];
+    restart.write_to(&mut page, 2048).unwrap();
+    for survivor in 0..4 {
+        let isolated = TestBlockDevice::new(device.block_count());
+        isolated.write_block(blocks[survivor], &page).unwrap();
+        isolated.flush().unwrap();
+        isolated.crash();
+        let selected = read_restart(&isolated, &bootstrap).unwrap();
+        assert_eq!(selected.restart, restart);
+        assert_eq!(selected.source, locations[survivor]);
+        let mut expected = [
+            Unusable(Invalid(JournalRestartError::InvalidSignature)); 4
+        ];
+        expected[survivor] = Matching;
+        assert_eq!(selected.page_status, expected);
+        assert!(selected.needs_repair());
+    }
+
+    let blank = TestBlockDevice::new(device.block_count());
+    assert_eq!(
+        read_restart(&blank, &bootstrap),
+        Err(JournalRestartDiscoveryError::Selection(
+            JournalRestartSelectionError::NoUsablePage {
+                failures: [
+                    Invalid(JournalRestartError::InvalidSignature); 4
+                ],
+            },
+        )),
+    );
+}
+
+/// Checks capacity and bootstrap-context rejection before device reads.
+///
+/// # Panics
+///
+/// Panics if invalid context is accepted or consumes a scheduled read fault.
+fn test_restart_device_context() {
+    use JournalRestartDiscoveryError::{InvalidBootstrap, InvalidDeviceSize};
+    let (device, bootstrap) = restart_device();
+    let mut page = [0; JOURNAL_PAGE_SIZE];
+    for (invalid, error) in [
+        (Bootstrap {
+            volume_size_bytes: bootstrap.volume_size_bytes - 4096,
+            ..bootstrap
+        }, BootstrapError::VolumeLengthMismatch),
+        (Bootstrap {
+            journal_b: bootstrap.journal_a,
+            ..bootstrap
+        }, BootstrapError::OverlappingRegions),
+        (Bootstrap {
+            journal_page_count: 2,
+            ..bootstrap
+        }, BootstrapError::InvalidJournalCapacity),
+        (Bootstrap {
+            journal_a: u64::MAX,
+            ..bootstrap
+        }, BootstrapError::InvalidRegion { start: u64::MAX, count: 2048 }),
+    ] {
+        device.fail_next(IoOperation::Read);
+        assert_eq!(
+            read_restart(&device, &invalid), Err(InvalidBootstrap(error))
+        );
+        assert_eq!(
+            device.read_block(256, &mut page),
+            Err(FileSystemError::DiskReadError),
+        );
+    }
+
+    let oversized = TestBlockDevice::new(u64::MAX);
+    assert_eq!(
+        read_restart(&oversized, &bootstrap),
+        Err(InvalidDeviceSize { block_count: u64::MAX }),
+    );
 }
 
 /// Checks all survivor locations and combinations of old/new checkpoints.

@@ -16,8 +16,9 @@ use crate::file_system::virtual_fs::driver::BlockDevice;
 use crate::file_system::virtual_fs::types::FileSystemError;
 use crate::crypto::Uuid;
 use crate::crypto::checksum::crc32c;
+use super::super::journal::{JournalWrap, JournalWrapError};
 
-/// Runs journal planning and restart-record regression checks.
+/// Runs journal planning and record regression checks.
 ///
 /// # Panics
 ///
@@ -55,6 +56,206 @@ pub(super) fn run() {
 
     crate::sprintln!("[*] CrapFS: journal restart device context");
     test_restart_device_context();
+
+    crate::sprintln!("[*] CrapFS: journal WRAP serialization");
+    test_wrap_serialization();
+
+    crate::sprintln!("[*] CrapFS: journal WRAP validation");
+    test_wrap_validation();
+
+    crate::sprintln!("[*] CrapFS: journal WRAP bounds");
+    test_wrap_bounds();
+}
+
+/// Constructs WRAP contents for ring position 2000 in a 2046-page ring.
+///
+/// # Returns
+///
+/// Returns a record skipping the final 46 ring pages.
+fn wrap_fixture() -> JournalWrap {
+    JournalWrap {
+        journal_uuid: restart_fixture().journal_uuid,
+        sequence: 0x0102_0304_0506_0708,
+        skipped_page_count: 46,
+    }
+}
+
+/// Rechecksums a modified control-page fixture using the single-call CRC API.
+///
+/// # Arguments
+///
+/// * `page` - Complete control page to checksum in place.
+fn seal_control(page: &mut [u8; JOURNAL_PAGE_SIZE]) {
+    page[56..60].fill(0);
+    let checksum = crc32c(page);
+    page[56..60].copy_from_slice(&checksum.to_le_bytes());
+}
+
+/// Checks WRAP field offsets, byte order, padding, and checksum coverage.
+///
+/// # Panics
+///
+/// Panics if serialized bytes or parsed contents differ from the fixtures.
+fn test_wrap_serialization() {
+    let expected_header: [u8; 56] = [
+        0x43, 0x52, 0x41, 0x50, 0x4A, 0x52, 0x4E, 0x4C,
+        1, 0, 2, 0, 0, 0, 0, 0,
+        0, 1, 2, 3, 4, 5, 6, 7,
+        8, 9, 10, 11, 12, 13, 14, 15,
+        8, 7, 6, 5, 4, 3, 2, 1,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 1, 0, 0, 0,
+    ];
+    let expected_body: [u8; 24] = [
+        46, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        9, 7, 6, 5, 4, 3, 2, 1,
+    ];
+
+    let record = wrap_fixture();
+    let mut page = [0xA5; JOURNAL_PAGE_SIZE];
+    record.write_to(&mut page, 2046, 2000).unwrap();
+    assert_eq!(&page[..56], &expected_header);
+    assert_eq!(&page[64..88], &expected_body);
+    assert!(
+        page[60..64].iter().chain(page[88..].iter()).all(|&byte| byte == 0));
+
+    let stored_crc = [page[56], page[57], page[58], page[59]];
+    page[56..60].fill(0);
+    assert_eq!(stored_crc, crc32c(&page).to_le_bytes());
+
+    page[56..60].copy_from_slice(&stored_crc);
+    assert_eq!(
+        JournalWrap::parse(
+            &page, record.journal_uuid, record.sequence, 2046, 2000),
+        Ok(record),
+    );
+}
+
+/// Checks damaged, stale, misplaced, and checksum-valid malformed WRAP pages.
+///
+/// # Panics
+///
+/// Panics if invalid records are accepted or diagnostics are incorrect.
+fn test_wrap_validation() {
+    use JournalWrapError::*;
+    let record = wrap_fixture();
+    let mut page = [0; JOURNAL_PAGE_SIZE];
+    record.write_to(&mut page, 2046, 2000).unwrap();
+
+    assert_eq!(
+        JournalWrap::parse(&page[..4095], record.journal_uuid,
+            record.sequence, 2046, 2000),
+        Err(InvalidPageSize),
+    );
+    assert_eq!(
+        JournalWrap::parse(&page, Uuid::from_bytes([0xFF; 16]),
+            record.sequence, 2046, 2000),
+        Err(WrongJournal),
+    );
+    assert_eq!(
+        JournalWrap::parse(&page, record.journal_uuid,
+            record.sequence + 1, 2046, 2000),
+        Err(WrongSequence),
+    );
+    assert_eq!(
+        JournalWrap::parse(&page, record.journal_uuid,
+            record.sequence, 2046, 2001),
+        Err(InvalidGeometry),
+    );
+
+    for offset in [16, 32, 40, 48, 52, 56, 60, 64, 72, 80, 4095] {
+        page[offset] ^= 1;
+        assert_eq!(
+            JournalWrap::parse(&page, record.journal_uuid,
+                record.sequence, 2046, 2000),
+            Err(ChecksumMismatch),
+        );
+        page[offset] ^= 1;
+    }
+
+    for (offset, value, error) in [
+        (0, b'X', InvalidSignature),
+        (8, 2, UnsupportedVersion(2)),
+        (10, 1, UnexpectedRecordType(1)),
+        (12, 1, UnsupportedFlags(1)),
+        (40, 1, InvalidControlFields),
+        (48, 1, InvalidControlFields),
+        (52, 0, InvalidControlFields),
+        (60, 1, NonzeroReservedBytes),
+        (64, 45, InvalidGeometry),
+        (72, 1, InvalidNextPosition),
+        (80, 0, InvalidNextSequence),
+        (88, 1, NonzeroReservedBytes),
+        (4095, 1, NonzeroReservedBytes),
+    ] {
+        record.write_to(&mut page, 2046, 2000).unwrap();
+        page[offset] = value;
+        seal_control(&mut page);
+        assert_eq!(
+            JournalWrap::parse(&page, record.journal_uuid,
+                record.sequence, 2046, 2000),
+            Err(error),
+        );
+    }
+}
+
+/// Checks rejected serialization, sequence limits, and package-plan
+/// compatibility.
+///
+/// # Panics
+///
+/// Panics if rejected writes modify output or WRAP disagrees with its plan.
+fn test_wrap_bounds() {
+    use JournalWrapError::*;
+    let record = wrap_fixture();
+    let mut page = [0xA5; JOURNAL_PAGE_SIZE];
+    assert_eq!(
+        record.write_to(&mut page[..4095], 2046, 2000),
+        Err(InvalidPageSize),
+    );
+
+    for (invalid, ring_pages, position, error) in [
+        (record, 0, 0, InvalidGeometry),
+        (record, 2046, 2046, InvalidGeometry),
+        (JournalWrap { skipped_page_count: 0, ..record },
+            2046, 2000, InvalidGeometry),
+        (JournalWrap { sequence: 0, ..record },
+            2046, 2000, InvalidSequence),
+        (JournalWrap { sequence: u64::MAX, ..record },
+            2046, 2000, SequenceExhausted),
+    ] {
+        assert_eq!(
+            invalid.write_to(&mut page, ring_pages, position), Err(error));
+        assert!(page.iter().all(|&byte| byte == 0xA5));
+    }
+
+    let boundary = JournalWrap {
+        sequence: u64::MAX - 1,
+        skipped_page_count: 1,
+        ..record
+    };
+    boundary.write_to(&mut page, 2046, 2045).unwrap();
+    assert_eq!(
+        JournalWrap::parse(&page, boundary.journal_uuid,
+            boundary.sequence, 2046, 2045),
+        Ok(boundary),
+    );
+
+    let plan = plan_package(4, 2046, 2044, 100).unwrap();
+    let wrap_plan = plan.wrap.unwrap();
+    let planned_record = JournalWrap {
+        journal_uuid: record.journal_uuid,
+        sequence: wrap_plan.sequence,
+        skipped_page_count: wrap_plan.skipped_page_count,
+    };
+    planned_record.write_to(&mut page, 2046, wrap_plan.ring_position).unwrap();
+    assert_eq!(&page[80..88], &plan.transaction_id.to_le_bytes());
+    assert_eq!(
+        JournalWrap::parse(&page, record.journal_uuid,
+            wrap_plan.sequence, 2046, wrap_plan.ring_position),
+        Ok(planned_record),
+    );
 }
 
 /// Creates sparse storage with four durable restart pages and valid geometry.

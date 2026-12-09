@@ -33,6 +33,12 @@ const JOURNAL_VERSION: u16 = 1;
 /// Record type identifying a restart page.
 const RESTART_TYPE: u16 = 1;
 
+/// Record type identifying an explicit transition to ring position zero.
+const WRAP_TYPE: u16 = 2;
+
+/// Byte offset of the checksum in the common transaction-control header.
+const CONTROL_CHECKSUM_OFFSET: usize = 56;
+
 /// Journal-relative page at which the ring begins, after restart A and B.
 const RING_START_PAGE: u64 = 2;
 
@@ -590,6 +596,274 @@ fn restart_checksum(page: &[u8; JOURNAL_PAGE_SIZE]) -> u32 {
     checksum.update(&page[..RESTART_CHECKSUM_OFFSET]);
     checksum.update(&[0; 4]);
     checksum.update(&page[RESTART_CHECKSUM_OFFSET + 4..]);
+    checksum.finalize()
+}
+
+/// Errors encountered while parsing or serializing WRAP records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum JournalWrapError {
+    /// Input or output does not contain exactly one journal page.
+    InvalidPageSize,
+
+    /// Signature does not identify a journal record.
+    InvalidSignature,
+
+    /// Record version is unsupported.
+    UnsupportedVersion(u16),
+
+    /// Record type does not identify WRAP.
+    UnexpectedRecordType(u16),
+
+    /// Record contains unsupported flags.
+    UnsupportedFlags(u32),
+
+    /// Calculated and stored page checksums differ.
+    ChecksumMismatch,
+
+    /// At least one reserved byte is nonzero.
+    NonzeroReservedBytes,
+
+    /// Record belongs to another journal.
+    WrongJournal,
+
+    /// Record sequence differs from the scanner's expected sequence.
+    WrongSequence,
+
+    /// WRAP transaction ID/index/count are not zero/zero/one.
+    InvalidControlFields,
+
+    /// Ring position or skipped-page count does not describe the exact tail.
+    InvalidGeometry,
+
+    /// Next ring position is not zero.
+    InvalidNextPosition,
+
+    /// Stored next sequence does not immediately follow this record's sequence.
+    InvalidNextSequence,
+
+    /// Sequence zero is reserved.
+    InvalidSequence,
+
+    /// Advancing this record's sequence would overflow.
+    SequenceExhausted,
+
+    /// A checked field access failed within the fixed page layout.
+    FieldAccess(CodecError),
+}
+
+impl From<CodecError> for JournalWrapError {
+    /// Preserves a field-access failure in WRAP diagnostics.
+    ///
+    /// # Arguments
+    ///
+    /// * `error` - Error returned by a byte codec.
+    ///
+    /// # Returns
+    ///
+    /// Returns the corresponding WRAP field-access error.
+    fn from(error: CodecError) -> Self {
+        Self::FieldAccess(error)
+    }
+}
+
+/// Explicit transition from a ring-tail position to ring page zero.
+///
+/// Skipped pages include the WRAP page itself and consume no additional
+/// sequences. The publisher must make WRAP durable before writing the following
+/// package at zero. This record does not authorize reuse of retained records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct JournalWrap {
+    /// Journal identity in canonical UUID byte order.
+    pub journal_uuid: Uuid,
+
+    /// Nonzero sequence assigned to this WRAP record.
+    pub sequence: u64,
+
+    /// Number of ring-tail pages skipped, including this record's page.
+    pub skipped_page_count: u64,
+}
+
+impl JournalWrap {
+    /// Serializes WRAP into a zero-padded memory page.
+    ///
+    /// The next position is fixed at zero and the next sequence is derived.
+    /// All semantic checks precede modification of the output.
+    ///
+    /// # Arguments
+    ///
+    /// * `page`            - Destination containing exactly 4096 bytes.
+    /// * `ring_page_count` - Ring capacity excluding restart pages.
+    /// * `ring_position`   - Ring-relative page where this record will be
+    ///   stored.
+    ///
+    /// # Returns
+    ///
+    /// Returns success, or a validation error. Size and semantic errors leave
+    /// the output unchanged. No device I/O or durable publication is performed.
+    pub fn write_to(
+        &self,
+        page: &mut [u8],
+        ring_page_count: u64,
+        ring_position: u64,
+    ) -> Result<(), JournalWrapError> {
+        let page: &mut [u8; JOURNAL_PAGE_SIZE] = page
+            .try_into()
+            .map_err(|_| JournalWrapError::InvalidPageSize)?;
+        let next_sequence = self.validate(ring_page_count, ring_position)?;
+
+        page.fill(0);
+        write_bytes(page, 0, &JOURNAL_SIGNATURE)?;
+        write_u16(page, 8, JOURNAL_VERSION)?;
+        write_u16(page, 10, WRAP_TYPE)?;
+        write_bytes(page, 16, self.journal_uuid.as_bytes())?;
+        write_u64(page, 32, self.sequence)?;
+        write_u32(page, 52, 1)?;
+        write_u64(page, 64, self.skipped_page_count)?;
+        write_u64(page, 80, next_sequence)?;
+
+        let checksum = control_page_checksum(page);
+        write_u32(page, CONTROL_CHECKSUM_OFFSET, checksum)?;
+
+        Ok(())
+    }
+
+    /// Parses WRAP against its expected identity, sequence, and ring location.
+    ///
+    /// A checksum-valid page cannot redirect recovery unless its sequence
+    /// matches the scanner and its skip reaches exactly the observed ring end.
+    ///
+    /// # Arguments
+    ///
+    /// * `page`                  - Complete serialized WRAP page.
+    /// * `expected_journal_uuid` - Journal identity expected by the scanner.
+    /// * `expected_sequence`     - Sequence expected at the observed location.
+    /// * `ring_page_count`       - Ring capacity excluding restart pages.
+    /// * `ring_position`         - Actual ring-relative location from which
+    ///   the page came.
+    ///
+    /// # Returns
+    ///
+    /// Returns validated WRAP contents, or a specific validation error.
+    pub fn parse(
+        page: &[u8],
+        expected_journal_uuid: Uuid,
+        expected_sequence: u64,
+        ring_page_count: u64,
+        ring_position: u64,
+    ) -> Result<Self, JournalWrapError> {
+        let page: &[u8; JOURNAL_PAGE_SIZE] = page
+            .try_into()
+            .map_err(|_| JournalWrapError::InvalidPageSize)?;
+
+        if read_bytes::<8>(page, 0)? != JOURNAL_SIGNATURE {
+            return Err(JournalWrapError::InvalidSignature);
+        }
+
+        let version = read_u16(page, 8)?;
+        if version != JOURNAL_VERSION {
+            return Err(JournalWrapError::UnsupportedVersion(version));
+        }
+
+        let record_type = read_u16(page, 10)?;
+        if record_type != WRAP_TYPE {
+            return Err(JournalWrapError::UnexpectedRecordType(record_type));
+        }
+
+        let flags = read_u32(page, 12)?;
+        if flags != 0 {
+            return Err(JournalWrapError::UnsupportedFlags(flags));
+        }
+
+        if read_u32(page, CONTROL_CHECKSUM_OFFSET)? != control_page_checksum(
+            page)
+        {
+            return Err(JournalWrapError::ChecksumMismatch);
+        }
+
+        if page[60..64].iter().chain(page[88..].iter()).any(|&byte| byte != 0) {
+            return Err(JournalWrapError::NonzeroReservedBytes);
+        }
+
+        if read_u64(page, 40)? != 0
+            || read_u32(page, 48)? != 0
+            || read_u32(page, 52)? != 1
+        {
+            return Err(JournalWrapError::InvalidControlFields);
+        }
+
+        if read_u64(page, 72)? != 0 {
+            return Err(JournalWrapError::InvalidNextPosition);
+        }
+
+        let record = Self {
+            journal_uuid: Uuid::from_bytes(read_bytes::<16>(page, 16)?),
+            sequence: read_u64(page, 32)?,
+            skipped_page_count: read_u64(page, 64)?,
+        };
+        if record.journal_uuid != expected_journal_uuid {
+            return Err(JournalWrapError::WrongJournal);
+        }
+
+        let next_sequence = record.validate(ring_page_count, ring_position)?;
+        if record.sequence != expected_sequence {
+            return Err(JournalWrapError::WrongSequence);
+        }
+
+        if read_u64(page, 80)? != next_sequence {
+            return Err(JournalWrapError::InvalidNextSequence);
+        }
+
+        Ok(record)
+    }
+
+    /// Checks sequence advancement and the exact number of remaining ring
+    /// pages.
+    ///
+    /// # Arguments
+    ///
+    /// * `ring_page_count` - Ring capacity excluding restart pages.
+    /// * `ring_position`   - Ring-relative location of the WRAP record.
+    ///
+    /// # Returns
+    ///
+    /// Returns the next sequence, or a sequence/geometry validation error.
+    fn validate(
+        &self,
+        ring_page_count: u64,
+        ring_position: u64,
+    ) -> Result<u64, JournalWrapError> {
+        if self.sequence == 0 {
+            return Err(JournalWrapError::InvalidSequence);
+        }
+
+        let next_sequence = self.sequence.checked_add(1)
+            .ok_or(JournalWrapError::SequenceExhausted)?;
+
+        if ring_page_count == 0
+            || ring_position >= ring_page_count
+            || self.skipped_page_count != ring_page_count - ring_position
+        {
+            return Err(JournalWrapError::InvalidGeometry);
+        }
+
+        Ok(next_sequence)
+    }
+}
+
+/// Calculates a control-page CRC with its checksum field treated as zero.
+///
+/// # Arguments
+///
+/// * `page` - Complete transaction-control page.
+///
+/// # Returns
+///
+/// Returns CRC32C without copying or modifying the page.
+fn control_page_checksum(page: &[u8; JOURNAL_PAGE_SIZE]) -> u32 {
+    let mut checksum = Crc32c::new();
+    checksum.update(&page[..CONTROL_CHECKSUM_OFFSET]);
+    checksum.update(&[0; 4]);
+    checksum.update(&page[CONTROL_CHECKSUM_OFFSET + 4..]);
     checksum.finalize()
 }
 

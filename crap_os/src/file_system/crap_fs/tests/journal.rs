@@ -16,7 +16,10 @@ use crate::file_system::virtual_fs::driver::BlockDevice;
 use crate::file_system::virtual_fs::types::FileSystemError;
 use crate::crypto::Uuid;
 use crate::crypto::checksum::crc32c;
-use super::super::journal::{JournalWrap, JournalWrapError};
+use super::super::journal::{
+    JournalWrap, JournalWrapError, JournalMarker, JournalMarkerError,
+    JournalMarkerType
+};
 
 /// Runs journal planning and record regression checks.
 ///
@@ -65,6 +68,222 @@ pub(super) fn run() {
 
     crate::sprintln!("[*] CrapFS: journal WRAP bounds");
     test_wrap_bounds();
+
+    crate::sprintln!("[*] CrapFS: journal marker serialization");
+    test_marker_serialization();
+
+    crate::sprintln!("[*] CrapFS: journal marker validation");
+    test_marker_validation();
+
+    crate::sprintln!("[*] CrapFS: journal marker bounds");
+    test_marker_bounds();
+}
+
+/// Constructs PREPARED contents for a four-image transaction.
+///
+/// # Returns
+///
+/// Returns a marker carrying a fixed manifest checksum.
+fn marker_fixture() -> JournalMarker {
+    JournalMarker {
+        marker_type: JournalMarkerType::Prepared,
+        journal_uuid: restart_fixture().journal_uuid,
+        transaction_id: 0x0102_0304_0506_0708,
+        before_image_count: 4,
+        manifest_checksum: 0x89AB_CDEF,
+    }
+}
+
+/// Checks both marker types against literal bytes and independent CRC
+/// composition.
+///
+/// # Panics
+///
+/// Panics if marker fields, padding, checksums, or parsed contents are
+/// incorrect.
+fn test_marker_serialization() {
+    use JournalMarkerType::{Prepared, Commit};
+    let mut expected_header: [u8; 56] = [
+        0x43, 0x52, 0x41, 0x50, 0x4A, 0x52, 0x4E, 0x4C,
+        1, 0, 3, 0, 0, 0, 0, 0,
+        0, 1, 2, 3, 4, 5, 6, 7,
+        8, 9, 10, 11, 12, 13, 14, 15,
+        13, 7, 6, 5, 4, 3, 2, 1,
+        8, 7, 6, 5, 4, 3, 2, 1,
+        5, 0, 0, 0, 7, 0, 0, 0,
+    ];
+
+    let expected_body = [
+        1, 0, 0, 0, 4, 0, 0, 0, 0xEF, 0xCD, 0xAB, 0x89,
+    ];
+
+    for (marker_type, record_type, index, sequence_low, position) in [
+        (Prepared, 3, 5, 13, 105),
+        (Commit, 4, 6, 14, 106),
+    ] {
+        let marker = JournalMarker { marker_type, ..marker_fixture() };
+        let mut page = [0xA5; JOURNAL_PAGE_SIZE];
+        marker.write_to(&mut page, 2046, 100).unwrap();
+        expected_header[10] = record_type;
+        expected_header[32] = sequence_low;
+        expected_header[48] = index;
+
+        assert_eq!(&page[..56], &expected_header);
+        assert_eq!(&page[64..76], &expected_body);
+        assert!(page[60..64].iter().chain(
+            page[76..].iter()).all(|&byte| byte == 0));
+        let stored_crc = [page[56], page[57], page[58], page[59]];
+        page[56..60].fill(0);
+        assert_eq!(stored_crc, crc32c(&page).to_le_bytes());
+        page[56..60].copy_from_slice(&stored_crc);
+        assert_eq!(
+            JournalMarker::parse(&page, marker.journal_uuid,
+                marker.transaction_id, 2046, 100, position),
+            Ok(marker),
+        );
+    }
+}
+
+/// Checks stale, misplaced, damaged, and checksum-valid malformed markers.
+///
+/// # Panics
+///
+/// Panics if malformed records are accepted or diagnostics are incorrect.
+fn test_marker_validation() {
+    use JournalMarkerError::*;
+    let marker = marker_fixture();
+    let mut page = [0; JOURNAL_PAGE_SIZE];
+    marker.write_to(&mut page, 2046, 100).unwrap();
+
+    assert_eq!(
+        JournalMarker::parse(&page[..4095], marker.journal_uuid,
+            marker.transaction_id, 2046, 100, 105),
+        Err(InvalidPageSize),
+    );
+    assert_eq!(
+        JournalMarker::parse(&page, Uuid::from_bytes([0xFF; 16]),
+            marker.transaction_id, 2046, 100, 105),
+        Err(WrongJournal),
+    );
+    assert_eq!(
+        JournalMarker::parse(&page, marker.journal_uuid,
+            marker.transaction_id + 1, 2046, 100, 105),
+        Err(WrongTransaction),
+    );
+    assert_eq!(
+        JournalMarker::parse(&page, marker.journal_uuid,
+            marker.transaction_id, 2046, 100, 106),
+        Err(WrongPosition),
+    );
+    assert_eq!(
+        JournalMarker::parse(&page, marker.journal_uuid,
+            marker.transaction_id, 2046, 2044, 105),
+        Err(InvalidPackagePlacement),
+    );
+
+    for offset in [16, 32, 40, 48, 52, 56, 60, 64, 68, 72, 4095] {
+        page[offset] ^= 1;
+        assert_eq!(
+            JournalMarker::parse(&page, marker.journal_uuid,
+                marker.transaction_id, 2046, 100, 105),
+            Err(ChecksumMismatch),
+        );
+        page[offset] ^= 1;
+    }
+
+    for (offset, value, error) in [
+        (0, b'X', InvalidSignature),
+        (8, 2, UnsupportedVersion(2)),
+        (10, 2, UnexpectedRecordType(2)),
+        (10, 4, WrongPageIndex),
+        (12, 1, UnsupportedFlags(1)),
+        (32, 0, WrongSequence),
+        (40, 0, WrongTransaction),
+        (48, 6, WrongPageIndex),
+        (52, 8, InvalidPackageCounts),
+        (64, 2, InvalidPackageCounts),
+        (68, 5, InvalidPackageCounts),
+        (60, 1, NonzeroReservedBytes),
+        (76, 1, NonzeroReservedBytes),
+        (4095, 1, NonzeroReservedBytes),
+    ] {
+        marker.write_to(&mut page, 2046, 100).unwrap();
+        page[offset] = value;
+        seal_control(&mut page);
+        assert_eq!(
+            JournalMarker::parse(&page, marker.journal_uuid,
+                marker.transaction_id, 2046, 100, 105),
+            Err(error),
+        );
+    }
+}
+
+/// Checks rejected writes, manifest-count boundaries, and sequence exhaustion.
+///
+/// # Panics
+///
+/// Panics if rejected writes modify output or valid package boundaries fail.
+fn test_marker_bounds() {
+    use JournalMarkerError::{InvalidPageSize, InvalidPackagePlacement, Plan};
+    let marker = marker_fixture();
+    let mut page = [0xA5; JOURNAL_PAGE_SIZE];
+    assert_eq!(
+        marker.write_to(&mut page[..4095], 2046, 100),
+        Err(InvalidPageSize),
+    );
+
+    for (invalid, ring_pages, position, error) in [
+        (marker, 2046, 2046, Plan(JournalPlanError::InvalidRingGeometry)),
+        (marker, 6, 0, Plan(JournalPlanError::PackageExceedsRing)),
+        (marker, 2046, 2044, InvalidPackagePlacement),
+        (JournalMarker { transaction_id: 0, ..marker },
+            2046, 100, Plan(JournalPlanError::InvalidSequence)),
+        (JournalMarker { transaction_id: u64::MAX, ..marker },
+            2046, 100, Plan(JournalPlanError::SequenceExhausted)),
+        (JournalMarker { before_image_count: u32::MAX, ..marker },
+            2046, 100, Plan(JournalPlanError::PackagePageCountOverflow)),
+    ] {
+        assert_eq!(
+            invalid.write_to(&mut page, ring_pages, position), Err(error));
+        assert!(page.iter().all(|&byte| byte == 0xA5));
+    }
+
+    for images in [0, 250, 251] {
+        for marker_type in [
+            JournalMarkerType::Prepared, JournalMarkerType::Commit
+        ] {
+            let marker = JournalMarker {
+                marker_type, transaction_id: 100, before_image_count: images,
+                ..marker
+            };
+            let plan = plan_package(images, 4096, 10, 100).unwrap();
+            let index = match marker_type {
+                JournalMarkerType::Prepared => plan.prepared_page_index,
+                JournalMarkerType::Commit => plan.commit_page_index,
+            };
+            marker.write_to(&mut page, 4096, 10).unwrap();
+            assert_eq!(
+                JournalMarker::parse(&page, marker.journal_uuid,
+                    100, 4096, 10, 10 + u64::from(index)),
+                Ok(marker),
+            );
+        }
+    }
+
+    for (marker_type, position) in [
+        (JournalMarkerType::Prepared, 105),
+        (JournalMarkerType::Commit, 106),
+    ] {
+        let boundary = JournalMarker {
+            marker_type, transaction_id: u64::MAX - 7, ..marker
+        };
+        boundary.write_to(&mut page, 2046, 100).unwrap();
+        assert_eq!(
+            JournalMarker::parse(&page, boundary.journal_uuid,
+                boundary.transaction_id, 2046, 100, position),
+            Ok(boundary),
+        );
+    }
 }
 
 /// Constructs WRAP contents for ring position 2000 in a 2046-page ring.

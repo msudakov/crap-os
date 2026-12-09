@@ -36,6 +36,12 @@ const RESTART_TYPE: u16 = 1;
 /// Record type identifying an explicit transition to ring position zero.
 const WRAP_TYPE: u16 = 2;
 
+/// Record type identifying durable undo preparation.
+const PREPARED_TYPE: u16 = 3;
+
+/// Record type identifying committed metadata changes.
+const COMMIT_TYPE: u16 = 4;
+
 /// Byte offset of the checksum in the common transaction-control header.
 const CONTROL_CHECKSUM_OFFSET: usize = 56;
 
@@ -847,6 +853,312 @@ impl JournalWrap {
         }
 
         Ok(next_sequence)
+    }
+}
+
+/// Durability promise represented by a transaction marker.
+#[repr(u16)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum JournalMarkerType {
+    /// Undo information must be durable before normal metadata writes begin.
+    Prepared = PREPARED_TYPE,
+
+    /// Changed normal metadata must be durable before this marker is published.
+    Commit = COMMIT_TYPE,
+}
+
+impl JournalMarkerType {
+    /// Gets this marker's package-relative page index.
+    ///
+    /// # Arguments
+    ///
+    /// * `plan` - Validated transaction package layout.
+    ///
+    /// # Returns
+    ///
+    /// Returns the PREPARED or COMMIT index from the plan.
+    fn page_index(self, plan: &JournalPackagePlan) -> u32 {
+        match self {
+            Self::Prepared => plan.prepared_page_index,
+            Self::Commit => plan.commit_page_index,
+        }
+    }
+}
+
+/// Errors encountered while parsing or serializing transaction markers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum JournalMarkerError {
+    /// Input or output does not contain exactly one journal page.
+    InvalidPageSize,
+
+    /// Signature does not identify a journal record.
+    InvalidSignature,
+
+    /// Record version is unsupported.
+    UnsupportedVersion(u16),
+
+    /// Record type identifies neither PREPARED nor COMMIT.
+    UnexpectedRecordType(u16),
+
+    /// Record contains unsupported flags.
+    UnsupportedFlags(u32),
+
+    /// Calculated and stored page checksums differ.
+    ChecksumMismatch,
+
+    /// At least one reserved byte is nonzero.
+    NonzeroReservedBytes,
+
+    /// Record belongs to another journal.
+    WrongJournal,
+
+    /// Transaction identity differs from the scanner's expected transaction.
+    WrongTransaction,
+
+    /// Package would require WRAP instead of fitting at its declared start.
+    InvalidPackagePlacement,
+
+    /// Manifest or total-package count disagrees with the image count.
+    InvalidPackageCounts,
+
+    /// Package-relative marker index disagrees with its marker type.
+    WrongPageIndex,
+
+    /// Stored sequence does not equal transaction ID plus marker index.
+    WrongSequence,
+
+    /// Observed ring position does not match the package's marker position.
+    WrongPosition,
+
+    /// Package geometry or sequence range could not be planned.
+    Plan(JournalPlanError),
+
+    /// A checked field access failed within the fixed page layout.
+    FieldAccess(CodecError),
+}
+
+impl From<CodecError> for JournalMarkerError {
+    /// Preserves a field-access failure in marker diagnostics.
+    ///
+    /// # Arguments
+    ///
+    /// * `error` - Error returned by a byte codec.
+    ///
+    /// # Returns
+    ///
+    /// Returns the corresponding marker field-access error.
+    fn from(error: CodecError) -> Self {
+        Self::FieldAccess(error)
+    }
+}
+
+/// PREPARED or COMMIT contents independent of their serialized representation.
+///
+/// Counts, indexes, and this page's sequence are derived from package geometry.
+/// PREPARED and COMMIT occupy separate pages; COMMIT does not overwrite
+/// PREPARED. The manifest checksum is carried here, not independently verified
+/// by parsing. Recovery must validate the ordered manifests and compare their
+/// complete CRC before accepting either marker as evidence for a transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct JournalMarker {
+    /// Durability promise and corresponding record type.
+    pub marker_type: JournalMarkerType,
+
+    /// Journal identity in canonical UUID byte order.
+    pub journal_uuid: Uuid,
+
+    /// First package sequence, also used as its transaction identity.
+    pub transaction_id: u64,
+
+    /// Number of physical before-image pages in the package.
+    pub before_image_count: u32,
+
+    /// Streaming CRC32C over all manifest pages with their CRC fields zeroed.
+    pub manifest_checksum: u32,
+}
+
+impl JournalMarker {
+    /// Serializes a marker after validating the complete package layout.
+    ///
+    /// Counts, index, and sequence are derived rather than supplied separately.
+    /// All semantic checks precede modification of the output.
+    ///
+    /// # Arguments
+    ///
+    /// * `page`                    - Destination containing exactly 4096 bytes.
+    /// * `ring_page_count`         - Ring capacity excluding restart pages.
+    /// * `package_start_ring_page` - Ring position of the first manifest.
+    ///
+    /// # Returns
+    ///
+    /// Returns success, or a validation error. Size and semantic errors leave
+    /// output unchanged. This writes memory only and makes no durability
+    /// promise.
+    pub fn write_to(
+        &self,
+        page: &mut [u8],
+        ring_page_count: u64,
+        package_start_ring_page: u64,
+    ) -> Result<(), JournalMarkerError> {
+        let page: &mut [u8; JOURNAL_PAGE_SIZE] = page
+            .try_into()
+            .map_err(|_| JournalMarkerError::InvalidPageSize)?;
+        let plan = self.validate_layout(
+            ring_page_count, package_start_ring_page)?;
+        let page_index = self.marker_type.page_index(&plan);
+        // The checked package sequence range includes both marker indexes.
+        let sequence = self.transaction_id + u64::from(page_index);
+
+        page.fill(0);
+        write_bytes(page, 0, &JOURNAL_SIGNATURE)?;
+        write_u16(page, 8, JOURNAL_VERSION)?;
+        write_u16(page, 10, self.marker_type as u16)?;
+        write_bytes(page, 16, self.journal_uuid.as_bytes())?;
+        write_u64(page, 32, sequence)?;
+        write_u64(page, 40, self.transaction_id)?;
+        write_u32(page, 48, page_index)?;
+        write_u32(page, 52, plan.package_page_count)?;
+        write_u32(page, 64, plan.manifest_page_count)?;
+        write_u32(page, 68, self.before_image_count)?;
+        write_u32(page, 72, self.manifest_checksum)?;
+
+        let checksum = control_page_checksum(page);
+        write_u32(page, CONTROL_CHECKSUM_OFFSET, checksum)?;
+
+        Ok(())
+    }
+
+    /// Parses a marker against its expected transaction and observed location.
+    ///
+    /// Package counts establish the required marker index and sequence. The
+    /// complete package must fit contiguously at its supplied start position.
+    /// Manifest contents and the marker's durability promise require subsequent
+    /// recovery validation.
+    ///
+    /// # Arguments
+    ///
+    /// * `page`                    - Complete serialized marker page.
+    /// * `expected_journal_uuid`   - Journal identity expected by the scanner.
+    /// * `expected_transaction_id` - Transaction currently being examined.
+    /// * `ring_page_count`         - Ring capacity excluding restart pages.
+    /// * `package_start_ring_page` - Ring position of the first manifest.
+    /// * `marker_ring_page`        - Actual ring position from which this
+    ///   marker was read.
+    ///
+    /// # Returns
+    ///
+    /// Returns validated marker fields, including the stored manifest checksum,
+    /// or a specific validation error.
+    pub fn parse(
+        page: &[u8],
+        expected_journal_uuid: Uuid,
+        expected_transaction_id: u64,
+        ring_page_count: u64,
+        package_start_ring_page: u64,
+        marker_ring_page: u64,
+    ) -> Result<Self, JournalMarkerError> {
+        let page: &[u8; JOURNAL_PAGE_SIZE] = page
+            .try_into()
+            .map_err(|_| JournalMarkerError::InvalidPageSize)?;
+
+        if read_bytes::<8>(page, 0)? != JOURNAL_SIGNATURE {
+            return Err(JournalMarkerError::InvalidSignature);
+        }
+
+        let version = read_u16(page, 8)?;
+        if version != JOURNAL_VERSION {
+            return Err(JournalMarkerError::UnsupportedVersion(version));
+        }
+
+        let marker_type = match read_u16(page, 10)? {
+            PREPARED_TYPE => JournalMarkerType::Prepared,
+            COMMIT_TYPE => JournalMarkerType::Commit,
+            other => return Err(
+                JournalMarkerError::UnexpectedRecordType(other)),
+        };
+
+        let flags = read_u32(page, 12)?;
+        if flags != 0 {
+            return Err(JournalMarkerError::UnsupportedFlags(flags));
+        }
+
+        if read_u32(page, CONTROL_CHECKSUM_OFFSET)? != control_page_checksum(
+            page)
+        {
+            return Err(JournalMarkerError::ChecksumMismatch);
+        }
+
+        if page[60..64].iter().chain(page[76..].iter()).any(|&byte| byte != 0) {
+            return Err(JournalMarkerError::NonzeroReservedBytes);
+        }
+
+        let marker = Self {
+            marker_type,
+            journal_uuid: Uuid::from_bytes(read_bytes::<16>(page, 16)?),
+            transaction_id: read_u64(page, 40)?,
+            before_image_count: read_u32(page, 68)?,
+            manifest_checksum: read_u32(page, 72)?,
+        };
+        if marker.journal_uuid != expected_journal_uuid {
+            return Err(JournalMarkerError::WrongJournal);
+        }
+        if marker.transaction_id != expected_transaction_id {
+            return Err(JournalMarkerError::WrongTransaction);
+        }
+
+        let plan = marker.validate_layout(
+            ring_page_count, package_start_ring_page)?;
+        if read_u32(page, 52)? != plan.package_page_count
+            || read_u32(page, 64)? != plan.manifest_page_count
+        {
+            return Err(JournalMarkerError::InvalidPackageCounts);
+        }
+
+        let page_index = marker_type.page_index(&plan);
+        if read_u32(page, 48)? != page_index {
+            return Err(JournalMarkerError::WrongPageIndex);
+        }
+
+        // The checked package fits both its ring interval and sequence range.
+        if read_u64(page, 32)? != marker.transaction_id + u64::from(page_index)
+        {
+            return Err(JournalMarkerError::WrongSequence);
+        }
+        if marker_ring_page != package_start_ring_page + u64::from(page_index) {
+            return Err(JournalMarkerError::WrongPosition);
+        }
+
+        Ok(marker)
+    }
+
+    /// Plans the marker's package without allowing an implicit move to ring
+    /// zero.
+    ///
+    /// # Arguments
+    ///
+    /// * `ring_page_count`         - Ring capacity excluding restart pages.
+    /// * `package_start_ring_page` - Required position of the first manifest.
+    ///
+    /// # Returns
+    ///
+    /// Returns the checked contiguous layout, or a planning/placement error.
+    fn validate_layout(
+        &self,
+        ring_page_count: u64,
+        package_start_ring_page: u64,
+    ) -> Result<JournalPackagePlan, JournalMarkerError> {
+        let plan = plan_package(
+            self.before_image_count,
+            ring_page_count,
+            package_start_ring_page,
+            self.transaction_id,
+        ).map_err(JournalMarkerError::Plan)?;
+
+        if plan.wrap.is_some() {
+            return Err(JournalMarkerError::InvalidPackagePlacement);
+        }
+
+        Ok(plan)
     }
 }
 

@@ -18,7 +18,7 @@ use crate::crypto::Uuid;
 use crate::crypto::checksum::crc32c;
 use super::super::journal::{
     JournalWrap, JournalWrapError, JournalMarker, JournalMarkerError,
-    JournalMarkerType
+    JournalMarkerType, JournalImageIdentity, JournalImageError
 };
 
 /// Runs journal planning and record regression checks.
@@ -77,6 +77,149 @@ pub(super) fn run() {
 
     crate::sprintln!("[*] CrapFS: journal marker bounds");
     test_marker_bounds();
+
+    crate::sprintln!("[*] CrapFS: journal image checksum encoding");
+    test_image_checksum_encoding();
+
+    crate::sprintln!("[*] CrapFS: journal image checksum binding");
+    test_image_checksum_binding();
+
+    crate::sprintln!("[*] CrapFS: journal image checksum bounds");
+    test_image_checksum_bounds();
+}
+
+/// Constructs an identity with distinct byte patterns for encoding tests.
+///
+/// The target value exercises byte order, not a particular volume's geometry.
+///
+/// # Returns
+///
+/// Returns a deterministic identity without allocating or generating UUIDs.
+fn image_identity_fixture() -> JournalImageIdentity {
+    JournalImageIdentity {
+        journal_uuid: restart_fixture().journal_uuid,
+        transaction_id: 0x0102030405060708,
+        image_index: 0x11223344,
+        target_page_number: 0x1020304050607080,
+    }
+}
+
+/// Checks streaming composition against independently assembled literal bytes.
+///
+/// # Panics
+///
+/// Panics if prefix fields, byte order, image coverage, or verification is
+/// wrong.
+fn test_image_checksum_encoding() {
+    let expected_prefix: [u8; 46] = [
+        0x43, 0x52, 0x41, 0x50, 0x55, 0x4E, 0x44, 0x4F,
+        1, 0,
+        0, 1, 2, 3, 4, 5, 6, 7,
+        8, 9, 10, 11, 12, 13, 14, 15,
+        8, 7, 6, 5, 4, 3, 2, 1,
+        0x44, 0x33, 0x22, 0x11,
+        0x80, 0x70, 0x60, 0x50, 0x40, 0x30, 0x20, 0x10,
+    ];
+
+    let identity = image_identity_fixture();
+    let mut image = [0; JOURNAL_PAGE_SIZE];
+    for (index, byte) in image.iter_mut().enumerate() {
+        *byte = (index & 0xFF) as u8;
+    }
+
+    let mut expected_input = [0; 46 + JOURNAL_PAGE_SIZE];
+    expected_input[..46].copy_from_slice(&expected_prefix);
+    expected_input[46..].copy_from_slice(&image);
+    let expected_checksum = crc32c(&expected_input);
+
+    assert_eq!(identity.checksum(&image), Ok(expected_checksum));
+    assert_eq!(identity.verify(&image, expected_checksum), Ok(()));
+}
+
+/// Checks that every identity field and separated image regions affect the CRC.
+///
+/// # Panics
+///
+/// Panics if changed bytes or identity are accepted under the original
+/// checksum.
+fn test_image_checksum_binding() {
+    let identity = image_identity_fixture();
+    let mut image = [0xA5; JOURNAL_PAGE_SIZE];
+    let expected = identity.checksum(&image).unwrap();
+    let mut changed_uuid = identity.journal_uuid.into_bytes();
+    changed_uuid[0] ^= 1;
+
+    for changed in [
+        JournalImageIdentity {
+            journal_uuid: Uuid::from_bytes(changed_uuid), ..identity
+        },
+        JournalImageIdentity {
+            transaction_id: identity.transaction_id ^ 1, ..identity
+        },
+        JournalImageIdentity {
+            image_index: identity.image_index ^ 1, ..identity
+        },
+        JournalImageIdentity {
+            target_page_number: identity.target_page_number ^ 1, ..identity
+        },
+    ] {
+        let actual = changed.checksum(&image).unwrap();
+        assert_ne!(actual, expected);
+        assert_eq!(
+            changed.verify(&image, expected),
+            Err(JournalImageError::ChecksumMismatch { expected, actual }),
+        );
+    }
+
+    for offset in [0, JOURNAL_PAGE_SIZE / 2, JOURNAL_PAGE_SIZE - 1] {
+        image[offset] ^= 1;
+        let actual = identity.checksum(&image).unwrap();
+        assert_ne!(actual, expected);
+        assert_eq!(
+            identity.verify(&image, expected),
+            Err(JournalImageError::ChecksumMismatch { expected, actual }),
+        );
+        image[offset] ^= 1;
+    }
+
+    assert_eq!(identity.verify(&image, expected), Ok(()));
+}
+
+/// Checks image length, reserved transaction identity, and checksum mismatch
+/// errors.
+///
+/// # Panics
+///
+/// Panics if invalid inputs are accepted or verification loses error details.
+fn test_image_checksum_bounds() {
+    use JournalImageError::*;
+    let identity = image_identity_fixture();
+    let image = [0; JOURNAL_PAGE_SIZE];
+
+    assert_eq!(identity.checksum(&[]), Err(InvalidPageSize));
+    assert_eq!(
+        identity.checksum(&image[..JOURNAL_PAGE_SIZE - 1]),
+        Err(InvalidPageSize),
+    );
+    assert_eq!(
+        identity.checksum(&[0; JOURNAL_PAGE_SIZE + 1]),
+        Err(InvalidPageSize),
+    );
+    assert_eq!(
+        identity.verify(&image[..JOURNAL_PAGE_SIZE - 1], 0),
+        Err(InvalidPageSize),
+    );
+
+    let invalid = JournalImageIdentity { transaction_id: 0, ..identity };
+    assert_eq!(invalid.checksum(&image), Err(InvalidTransaction));
+    assert_eq!(invalid.verify(&image, 0), Err(InvalidTransaction));
+
+    let actual = identity.checksum(&image).unwrap();
+    let expected = actual ^ 1;
+    assert_eq!(
+        identity.verify(&image, expected),
+        Err(ChecksumMismatch { expected, actual }),
+    );
 }
 
 /// Constructs PREPARED contents for a four-image transaction.

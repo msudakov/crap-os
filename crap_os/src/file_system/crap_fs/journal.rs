@@ -30,6 +30,9 @@ const JOURNAL_SIGNATURE: [u8; 8] = *b"CRAPJRNL";
 /// Initial journal record format version.
 const JOURNAL_VERSION: u16 = 1;
 
+/// Fixed prefix separating saved-image checksums from record-page checksums.
+const IMAGE_CHECKSUM_PREFIX: [u8; 8] = *b"CRAPUNDO";
+
 /// Record type identifying a restart page.
 const RESTART_TYPE: u16 = 1;
 
@@ -1159,6 +1162,120 @@ impl JournalMarker {
         }
 
         Ok(plan)
+    }
+}
+
+/// Errors encountered while checksumming or verifying saved before-images.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum JournalImageError {
+    /// A before-image must contain exactly one 4096-byte page.
+    InvalidPageSize,
+
+    /// Transaction identity zero is reserved.
+    InvalidTransaction,
+
+    /// Image bytes or their supplied identity differ from the recorded
+    /// checksum.
+    ChecksumMismatch {
+        /// Checksum stored in the validated manifest descriptor.
+        expected: u32,
+        /// Checksum calculated from the supplied identity and image bytes.
+        actual: u32,
+    },
+}
+
+/// Identity bound into the checksum of one raw before-image page.
+///
+/// The checksum input is the eight bytes CRAPUNDO, journal version u16,
+/// canonical journal UUID bytes, transaction ID u64, image index u32, target
+/// page number u64, and all 4096 image bytes, in that order. Numeric fields
+/// use little-endian encoding without padding.
+///
+/// This prefix is not stored in the raw image page. Manifest descriptors carry
+/// the resulting checksum. Callers must separately validate descriptor
+/// membership and target bounds/exclusions before restoring any data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct JournalImageIdentity {
+    /// Journal identity expected by the transaction.
+    pub journal_uuid: Uuid,
+
+    /// Nonzero transaction identity, equal to its first package sequence.
+    pub transaction_id: u64,
+
+    /// Zero-based index among the transaction's saved before-images.
+    pub image_index: u32,
+
+    /// Volume-relative physical metadata-page number, in 4096-byte pages.
+    pub target_page_number: u64,
+}
+
+impl JournalImageIdentity {
+    /// Calculates CRC32C over this identity and one complete before-image.
+    ///
+    /// The identity prefix and image are streamed without allocating or
+    /// assembling a combined buffer. This checks byte length and the reserved
+    /// transaction identity; it does not validate package or target geometry.
+    ///
+    /// # Arguments
+    ///
+    /// * `image` - Raw contents of the physical page before modification.
+    ///
+    /// # Returns
+    ///
+    /// Returns the identity-bound checksum, `InvalidPageSize` for an incorrect
+    /// image length, or `InvalidTransaction` for transaction identity zero.
+    pub fn checksum(&self, image: &[u8]) -> Result<u32, JournalImageError> {
+        if image.len() != JOURNAL_PAGE_SIZE {
+            return Err(JournalImageError::InvalidPageSize);
+        }
+
+        if self.transaction_id == 0 {
+            return Err(JournalImageError::InvalidTransaction);
+        }
+
+        let mut checksum = Crc32c::new();
+        checksum.update(&IMAGE_CHECKSUM_PREFIX);
+        checksum.update(&JOURNAL_VERSION.to_le_bytes());
+        checksum.update(self.journal_uuid.as_bytes());
+        checksum.update(&self.transaction_id.to_le_bytes());
+        checksum.update(&self.image_index.to_le_bytes());
+        checksum.update(&self.target_page_number.to_le_bytes());
+        checksum.update(image);
+
+        Ok(checksum.finalize())
+    }
+
+    /// Verifies before-image bytes against their manifest descriptor's
+    /// checksum.
+    ///
+    /// The caller supplies identity fields from the expected transaction and
+    /// validated descriptor. Successful verification does not authorize a
+    /// write to the target page or establish that rollback is required.
+    ///
+    /// # Arguments
+    ///
+    /// * `image`             - Raw before-image bytes to verify.
+    /// * `expected_checksum` - Checksum from the validated manifest descriptor.
+    ///
+    /// # Returns
+    ///
+    /// Returns success for matching contents and identity, a size/transaction
+    /// error, or `ChecksumMismatch` retaining expected and calculated values.
+    pub fn verify(
+        &self,
+        image: &[u8],
+        expected_checksum: u32,
+    ) -> Result<(), JournalImageError> {
+        let actual = self.checksum(image)?;
+
+        if actual != expected_checksum {
+            return Err(JournalImageError::ChecksumMismatch {
+                expected: expected_checksum,
+                actual,
+            });
+        }
+
+        Ok(())
     }
 }
 
